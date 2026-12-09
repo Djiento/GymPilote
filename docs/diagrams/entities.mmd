@@ -1,0 +1,24 @@
+erDiagram
+  USER ||--o{ ORGANIZATION : owns
+  ORGANIZATION ||--o{ ESTABLISHMENT : contains
+  USER ||--o{ MEMBERSHIP : assigned
+  ESTABLISHMENT ||--o{ MEMBERSHIP : scopes
+  ORGANIZATION ||--o{ CLIENT : owns
+  CLIENT }o--o{ ESTABLISHMENT : member_of
+  CLIENT ||--o{ SUBSCRIPTION : enrolls
+  SUBSCRIPTION_PLAN ||--o{ SUBSCRIPTION : selected
+  CLIENT ||--o{ PAYMENT : pays
+  PAYMENT ||--o{ REFUND : refunded
+  PAYMENT ||--o{ PAYMENT_ALLOCATION : allocates
+  SUBSCRIPTION ||--o{ PAYMENT_ALLOCATION : funded_by
+  ESTABLISHMENT ||--o{ CASH_SESSION : operates
+  CASH_SESSION ||--o{ CASH_MOVEMENT : records
+  CLIENT ||--o{ ATTENDANCE : visits
+  COACH_PROFILE ||--o{ TRAINING_ASSIGNMENT : coaches
+  CLIENT ||--o{ TRAINING_ASSIGNMENT : assigned
+  ORGANIZATION ||--o{ PRODUCT : catalogs
+  PRODUCT ||--o{ STOCK_BALANCE : counted
+  PURCHASE_ORDER ||--o{ PURCHASE_ORDER_LINE : includes
+  ESTABLISHMENT ||--o{ SALE : sells
+  SALE ||--o{ SALE_LINE : includes
+  SALE ||--o{ SALE_RETURN : returned

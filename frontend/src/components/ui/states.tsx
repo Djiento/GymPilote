@@ -1,0 +1,5 @@
+import { AlertCircle, Inbox, LoaderCircle } from "lucide-react";
+
+export function LoadingState({ label = "Chargement…" }: { label?: string }) { return <div className="flex items-center gap-3 py-10 text-sm muted" role="status"><LoaderCircle className="size-5 animate-spin" />{label}</div>; }
+export function ErrorState({ title = "Une erreur est survenue", detail, action }: { title?: string; detail?: string; action?: React.ReactNode }) { return <div className="panel p-6" role="alert"><AlertCircle className="mb-3 size-5 text-orange-600" /><h2 className="font-semibold">{title}</h2><p className="mt-1 text-sm muted">{detail ?? "Réessayez dans un instant."}</p>{action && <div className="mt-4">{action}</div>}</div>; }
+export function EmptyState({ title, detail, icon }: { title: string; detail: string; icon?: React.ReactNode }) { return <div className="panel flex flex-col items-center px-6 py-12 text-center"><div className="mb-3 text-orange-500">{icon ?? <Inbox className="size-7" />}</div><h2 className="font-semibold">{title}</h2><p className="mt-1 max-w-lg text-sm muted">{detail}</p></div>; }

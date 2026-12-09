@@ -1,0 +1,10 @@
+{
+  "name": "GymPilote",
+  "short_name": "GymPilote",
+  "description": "Gestion de votre salle de sport",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f7fa",
+  "theme_color": "#ef6b35",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

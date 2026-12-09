@@ -1,0 +1,32 @@
+"use client";
+
+import { zodResolver } from "@hookform/resolvers/zod";
+import { Dumbbell, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck } from "lucide-react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
+import { useForm } from "react-hook-form";
+import { z } from "zod";
+import Link from "next/link";
+import { useQuery } from "@tanstack/react-query";
+import { useSession } from "@/hooks/use-session";
+import { ApiError, api, INITIAL_SETUP_STATUS_KEY } from "@/lib/api";
+
+const schema = z.object({ email: z.email("Entrez une adresse e-mail valide."), password: z.string().min(1, "Le mot de passe est obligatoire.") });
+type LoginValues = z.infer<typeof schema>;
+
+function LoginForm() {
+  const { login } = useSession();
+  const setupStatus = useQuery({ queryKey: INITIAL_SETUP_STATUS_KEY, queryFn: ({ signal }) => api.initialSetupStatus(signal), retry: false, staleTime: 0 });
+  const searchParams = useSearchParams();
+  const [showPassword, setShowPassword] = useState(false);
+  const { register, handleSubmit, formState: { errors } } = useForm<LoginValues>({ resolver: zodResolver(schema), defaultValues: { email: "", password: "" } });
+  const submit = (values: LoginValues) => login.mutate({ ...values, next: searchParams.get("next") ?? undefined });
+  const error = login.error;
+  const message = error instanceof ApiError ? error.message : error?.message;
+  return <main className="grid min-h-screen bg-[var(--background)] lg:grid-cols-[1fr_1fr]">
+    <section className="relative hidden overflow-hidden bg-[#17202b] p-12 text-white lg:flex lg:flex-col lg:justify-between"><div className="absolute -right-24 -top-24 size-[430px] rounded-full border border-white/10" /><div className="absolute -right-4 -top-4 size-[280px] rounded-full border border-white/10" /><div className="relative flex items-center gap-3"><span className="grid size-10 place-items-center rounded-xl bg-orange-500"><Dumbbell className="size-5" /></span><span className="text-xl font-bold">Gym<span className="text-orange-400">Pilote</span></span></div><div className="relative max-w-lg"><p className="mb-4 text-sm font-semibold uppercase tracking-[.2em] text-orange-300">Votre salle, en mouvement</p><h1 className="text-5xl font-semibold leading-tight tracking-tight">Le pilotage de votre club, simplement.</h1><p className="mt-5 max-w-md text-base leading-7 text-slate-300">Clients, activités et opérations réunis dans un espace de gestion clair, pensé pour votre équipe.</p><div className="mt-10 flex items-center gap-3 text-sm text-slate-300"><ShieldCheck className="size-5 text-orange-300" />Données hébergées dans l’environnement de votre établissement</div></div><p className="relative text-xs text-slate-400">GymPilote · Plateforme de gestion sportive</p></section>
+    <section className="flex items-center justify-center px-5 py-12"><div className="w-full max-w-[420px]"><div className="mb-8 flex items-center gap-3 lg:hidden"><span className="grid size-10 place-items-center rounded-xl bg-orange-500 text-white"><Dumbbell className="size-5" /></span><span className="text-xl font-bold">Gym<span className="text-orange-600">Pilote</span></span></div><div className="mb-8"><p className="text-sm font-semibold text-orange-600">Ravi de vous revoir</p><h2 className="mt-2 text-3xl font-semibold tracking-tight">Connexion à votre espace</h2><p className="mt-2 text-sm muted">Utilisez les identifiants de votre compte GymPilote.</p></div><form className="space-y-5" onSubmit={handleSubmit(submit)} noValidate><div><label htmlFor="email" className="mb-2 block text-sm font-medium">Adresse e-mail</label><div className="flex h-12 items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 focus-within:border-orange-400"><Mail className="size-[18px] muted" /><input id="email" type="email" autoComplete="username" placeholder="nom@exemple.com" {...register("email")} className="w-full bg-transparent text-sm outline-none" /></div>{errors.email && <p className="mt-1.5 text-xs text-red-600">{errors.email.message}</p>}</div><div><label htmlFor="password" className="mb-2 block text-sm font-medium">Mot de passe</label><div className="flex h-12 items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 focus-within:border-orange-400"><LockKeyhole className="size-[18px] muted" /><input id="password" type={showPassword ? "text" : "password"} autoComplete="current-password" {...register("password")} className="w-full bg-transparent text-sm outline-none" /><button type="button" aria-label={showPassword ? "Masquer le mot de passe" : "Afficher le mot de passe"} onClick={() => setShowPassword(!showPassword)} className="muted"><Eye className="size-4" />{showPassword && <EyeOff className="hidden" />}</button></div>{errors.password && <p className="mt-1.5 text-xs text-red-600">{errors.password.message}</p>}</div>{message && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-300">{message}</div>}<button type="submit" disabled={login.isPending} className="button-primary flex h-12 w-full items-center justify-center rounded-xl text-sm font-semibold disabled:opacity-60">{login.isPending ? "Connexion…" : "Se connecter"}</button></form>{setupStatus.data?.initialized === false && <p className="mt-5 rounded-xl border border-orange-200 bg-orange-50 p-3 text-sm text-orange-950 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-200">Cette installation n’a pas encore de propriétaire. <Link href="/first-install" className="font-semibold underline underline-offset-4">Créer le premier compte propriétaire</Link></p>}{setupStatus.isError && <p role="status" className="mt-4 text-xs muted">Vérification de l’état de l’installation indisponible. L’administrateur réseau peut consulter le backend.</p>}<p className="mt-6 text-center text-xs muted">Connexion sécurisée par session · Aucun jeton stocké dans le navigateur</p><p className="mt-3 text-center text-xs muted">{searchParams.get("next") ? "Après connexion, vous serez redirigé vers votre espace." : "Besoin d’aide ? Contactez l’administrateur de votre salle."}</p></div></section>
+  </main>;
+}
+
+export default function LoginPage() { return <Suspense fallback={<div className="grid min-h-screen place-items-center text-sm muted">Chargement…</div>}><LoginForm /></Suspense>; }

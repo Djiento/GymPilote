@@ -1,0 +1,3 @@
+"use client";
+
+export function FormDialog({ open, title, children, onClose }: { open: boolean; title: string; children: React.ReactNode; onClose: () => void }) { if (!open) return null; return <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/45 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section role="dialog" aria-modal="true" aria-label={title} className="panel max-h-[90vh] w-full max-w-lg overflow-y-auto p-6 shadow-soft"><div className="mb-5 flex items-center justify-between"><h2 className="text-lg font-semibold">{title}</h2><button onClick={onClose} aria-label="Fermer" className="rounded-lg px-2 py-1 text-xl muted">×</button></div>{children}</section></div>; }

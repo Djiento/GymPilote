@@ -1,0 +1,3 @@
+import { Search, X } from "lucide-react";
+
+export function SearchInput({ value, onChange, placeholder = "Rechercher…", label = "Rechercher" }: { value: string; onChange: (value: string) => void; placeholder?: string; label?: string }) { return <label className="flex h-10 min-w-48 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3"><Search className="size-4 shrink-0 muted" /><input aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} className="w-full bg-transparent text-sm outline-none" />{value && <button type="button" aria-label="Effacer la recherche" onClick={() => onChange("")}><X className="size-4 muted" /></button>}</label>; }

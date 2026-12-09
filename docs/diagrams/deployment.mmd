@@ -1,0 +1,13 @@
+flowchart LR
+  subgraph Site[Installation indépendante du propriétaire]
+    LAN[Postes LAN] --> HTTPS[HTTPS reverse proxy]
+    VPN[Pairs WireGuard distants] --> HTTPS
+    HTTPS --> WEB[Next.js futur]
+    HTTPS --> API[Django / Waitress cible]
+    API --> DB[(PostgreSQL local)]
+    API --> MEDIA[(Médias locaux)]
+    WORKER[Worker notifications] --> DB
+    DB --> BACKUP[(Backup client)]
+    MEDIA --> BACKUP
+  end
+  API -. Internet requis .-> PROVIDERS[SMS / WhatsApp / paiements externes]

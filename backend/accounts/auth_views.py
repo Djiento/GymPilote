@@ -46,6 +46,8 @@ from .serializers import (
     PasswordResetRequestSerializer,
 )
 from .services import send_password_reset_email
+from .models import UserActionEvent
+from .services import log_user_action
 
 
 User = get_user_model()
@@ -166,6 +168,53 @@ class SessionLoginView(APIView):
             )
 
         login(request, user)
+        preferred = user.default_establishment
+        preferred_valid = (
+            preferred
+            and preferred.is_active
+            and preferred.organization.is_active
+            and (
+                preferred.organization.owner_id == user.pk
+                or EstablishmentMembership.objects.filter(
+                    user=user,
+                    establishment=preferred,
+                    is_active=True,
+                ).exists()
+            )
+        )
+        if preferred_valid:
+            request.session["active_establishment_id"] = str(preferred.pk)
+        else:
+            if user.default_establishment_id:
+                user.default_establishment = None
+                user.save(update_fields=["default_establishment", "updated_at"])
+            owned_establishment = (
+                Establishment.objects.filter(
+                    organization__owner=user,
+                    is_active=True,
+                    organization__is_active=True,
+                ).order_by("name", "id").first()
+            )
+            membership_establishment = (
+                EstablishmentMembership.objects.filter(
+                    user=user,
+                    is_active=True,
+                    establishment__is_active=True,
+                    establishment__organization__is_active=True,
+                )
+                .select_related("establishment")
+                .order_by("establishment__name", "establishment__id")
+                .first()
+            )
+            fallback = owned_establishment or (
+                membership_establishment.establishment
+                if membership_establishment
+                else None
+            )
+            if fallback:
+                request.session["active_establishment_id"] = str(fallback.pk)
+            else:
+                request.session.pop("active_establishment_id", None)
         response_data = AccountSerializer(user).data
         response_data["csrfToken"] = get_token(request)
         return Response(response_data)
@@ -234,6 +283,23 @@ class CurrentAccountView(APIView):
                     "role": "OWNER",
                     "permissions": [],
                 }
+        active_establishment_id = request.session.get("active_establishment_id")
+        if active_establishment_id not in establishments:
+            preferred_establishment_id = (
+                str(user.default_establishment_id)
+                if user.default_establishment_id
+                else None
+            )
+            if preferred_establishment_id in establishments:
+                active_establishment_id = preferred_establishment_id
+            elif establishments:
+                active_establishment_id = next(iter(establishments))
+            else:
+                active_establishment_id = None
+            if active_establishment_id:
+                request.session["active_establishment_id"] = active_establishment_id
+            else:
+                request.session.pop("active_establishment_id", None)
         profile.update(
             {
                 "organizations": list(organizations.values()),
@@ -252,8 +318,11 @@ class CurrentAccountView(APIView):
                         for permission in item["permissions"]
                     }
                 ),
-                "active_establishment_id": request.session.get(
-                    "active_establishment_id"
+                "active_establishment_id": active_establishment_id,
+                "default_establishment_id": (
+                    str(user.default_establishment_id)
+                    if user.default_establishment_id
+                    else None
                 ),
             }
         )
@@ -415,13 +484,31 @@ class AcceptInvitationView(APIView):
                         )
                     }
                 )
-            if not request.user.is_authenticated or request.user.pk != user.pk:
+            direct_pending_account = (
+                not user.email_verified
+                and not user.has_usable_password()
+            )
+            if (
+                not direct_pending_account
+                and (
+                    not request.user.is_authenticated
+                    or request.user.pk != user.pk
+                )
+            ):
                 raise PermissionDenied(
                     "Connectez-vous avec l'adresse e-mail invitée."
                 )
+            if direct_pending_account:
+                password = serializer.validated_data.get("password")
+                if not password:
+                    raise ValidationError(
+                        {"password": "Un mot de passe est obligatoire."}
+                    )
+                validate_password(password, user=user)
+                user.set_password(password)
             if not user.email_verified:
                 user.email_verified = True
-                user.save(update_fields=["email_verified", "updated_at"])
+                user.save(update_fields=["password", "email_verified", "updated_at"])
         else:
             if request.user.is_authenticated:
                 raise PermissionDenied(
@@ -442,14 +529,6 @@ class AcceptInvitationView(APIView):
             )
             created_user = True
 
-        if EstablishmentMembership.objects.filter(
-            establishment=invitation.establishment,
-            user=user,
-            is_active=True,
-        ).exists():
-            raise ValidationError(
-                {"token": "Ce compte est déjà affecté à l'établissement."}
-            )
         membership, _ = EstablishmentMembership.objects.update_or_create(
             establishment=invitation.establishment,
             user=user,
@@ -460,10 +539,36 @@ class AcceptInvitationView(APIView):
         )
         invitation.accepted_at = timezone.now()
         invitation.save(update_fields=["accepted_at"])
+        portal_linked = False
+        if invitation.role.name.casefold() == "client":
+            from clients.models import Client
+
+            if not Client.objects.filter(user=user).exists():
+                matching_profiles = Client.objects.select_for_update().filter(
+                    organization=invitation.establishment.organization,
+                    email__iexact=invitation.email,
+                    user__isnull=True,
+                    establishment_links__establishment=invitation.establishment,
+                    establishment_links__is_active=True,
+                )
+                if matching_profiles.count() == 1:
+                    profile = matching_profiles.first()
+                    profile.user = user
+                    profile.save(update_fields=["user", "updated_at"])
+                    portal_linked = True
+        log_user_action(
+            actor=user,
+            target_user=user,
+            action=UserActionEvent.Action.INVITATION_ACCEPTED,
+            organization=invitation.establishment.organization,
+            establishment=invitation.establishment,
+            context={"role": role_code_for_group(invitation.role.name)},
+        )
         return Response(
             {
                 "account": AccountSerializer(user).data,
                 "membership_id": membership.pk,
+                "client_portal_linked": portal_linked,
             },
             status=(
                 status.HTTP_201_CREATED

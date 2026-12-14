@@ -30,12 +30,15 @@
 
 ## E-mail sortant
 
-En développement, laisser `DEBUG=True` et ne pas définir `EMAIL_BACKEND` :
-Django utilise alors son backend console. En production, configurer dans `.env`
-un backend SMTP, son hôte, son port, TLS, son utilisateur et son mot de passe.
-Ne jamais placer de secrets dans `.env.example`. Sans SMTP opérationnel, les
-envois de réinitialisation et d'invitation échouent explicitement avec une
-réponse de service indisponible.
+Le SMTP peut être configuré depuis Paramètres → Notifications et est partagé
+par organisation. Son mot de passe est chiffré avec Fernet, avec une clé dérivée
+de `SECRET_KEY`. Sauvegarder la base PostgreSQL et la même `SECRET_KEY` ensemble;
+changer cette clé sans rotation préalable rend les identifiants enregistrés
+illisibles. Le backend SMTP fourni par Django et les variables `EMAIL_*` restent
+un repli de compatibilité lorsque l'organisation n'a pas de fournisseur SMTP
+administré dans l'application. Ne jamais placer de secrets dans
+`.env.example`. Sans SMTP opérationnel, les envois échouent explicitement avec
+une réponse de service indisponible.
 
 ## Rôles et permissions
 

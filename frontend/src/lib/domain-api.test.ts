@@ -86,6 +86,16 @@ describe("domain API contracts", () => {
     expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("X-CSRFToken")).toBe("csrf-training");
   });
 
+  it("sends the existing nutrition template tree to the Django detail endpoint", async () => {
+    setCsrfToken("csrf-nutrition");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ id: "nutrition-id" }), { headers: { "content-type": "application/json" } }));
+    const weeks = [{ week_number: 1, title: "Semaine adaptée", notes: "", days: [{ day_number: 2, title: "Jour modifié", notes: "", meals: [{ kind: "LUNCH", name: "Déjeuner", position: 1, recommended_time: "12:00", description: "", instructions: "", comments: "", foods: [{ food: "food-id", name_snapshot: "Riz", quantity: "150", unit: "G", comments: "", position: 1, alternatives: [] }] }] }] }];
+    await domainApi.updateNutritionProgram("nutrition-id", { name: "Programme ajusté", weeks });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/training/nutrition-programs/nutrition-id/");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).weeks).toEqual(weeks);
+    expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get("X-CSRFToken")).toBe("csrf-nutrition");
+  });
+
   it("requests member histories by server page and diary period", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ count: 30, next: "?page=2", previous: null, results: [] }), { headers: { "content-type": "application/json" } }));
     await domainApi.memberAssessments("member-id", "site-id", undefined, 2);

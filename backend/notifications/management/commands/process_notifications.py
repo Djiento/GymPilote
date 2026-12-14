@@ -8,6 +8,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from notifications.models import NotificationDelivery
+from notifications.automation import schedule_due_automations
 from notifications.services import process_notification_delivery
 
 
@@ -35,6 +36,7 @@ class Command(BaseCommand):
             time.sleep(options["interval"])
 
     def _process_batch(self, batch_size, lease_seconds):
+        scheduled = schedule_due_automations()
         now = timezone.now()
         stale_before = now - timedelta(seconds=lease_seconds)
         with transaction.atomic():
@@ -44,13 +46,14 @@ class Command(BaseCommand):
             )
             for delivery in stale:
                 delivery.status = NotificationDelivery.Status.FAILED
+                delivery.lease_token = None
                 delivery.last_error = "Traitement interrompu; reprise automatique par le worker."
                 delivery.next_attempt_at = (
                     now + timedelta(minutes=min(5 * delivery.attempts, 60))
                     if delivery.attempts < delivery.max_attempts
                     else None
                 )
-                delivery.save(update_fields=["status", "last_error", "next_attempt_at", "updated_at"])
+                delivery.save(update_fields=["status", "lease_token", "last_error", "next_attempt_at", "updated_at"])
 
         due = NotificationDelivery.objects.filter(
             status__in=[NotificationDelivery.Status.PENDING, NotificationDelivery.Status.FAILED],
@@ -62,4 +65,6 @@ class Command(BaseCommand):
                 process_notification_delivery(delivery_id)
             except Exception:
                 logger.exception("Échec inattendu du traitement de la livraison %s", delivery_id)
+        if scheduled:
+            self.stdout.write(f"{scheduled} automatisation(s) ajoutée(s) à la file.")
         return len(delivery_ids)

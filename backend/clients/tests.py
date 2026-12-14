@@ -134,6 +134,7 @@ class ClientsAPITests(APITestCase):
         self.assertEqual(unlinked.status_code, status.HTTP_200_OK)
         self.assertIsNone(unlinked.data["user"])
 
+
     def test_client_code_is_unique_within_organization(self):
         first = self.create_client()
         self.assertEqual(first.status_code, status.HTTP_201_CREATED)
@@ -568,4 +569,421 @@ class ClientsAPITests(APITestCase):
         self.assertEqual(
             self.client.get(f"/api/clients/{created.data['id']}/").status_code,
             status.HTTP_404_NOT_FOUND,
+        )
+
+
+class ClientPortalSecurityTests(APITestCase):
+    def setUp(self):
+        from accounts.roles import ensure_role_groups
+        from clients.models import ClientEstablishment
+        from establishments.models import Establishment, EstablishmentMembership
+        from organizations.models import Organization
+
+        ensure_role_groups(update_existing=True)
+        self.owner = User.objects.create_user(email="portal-owner@example.test", password="SafePass123!")
+        self.organization = Organization.objects.create(owner=self.owner, name="Portail test")
+        self.establishment = Establishment.objects.create(
+            organization=self.organization, name="Salle portail", code="PORTAIL"
+        )
+        self.account_a = User.objects.create_user(email="client-a@example.test", password="SafePass123!")
+        self.account_b = User.objects.create_user(email="client-b@example.test", password="SafePass123!")
+        client_role = Group.objects.get(name="client")
+        EstablishmentMembership.objects.create(user=self.account_a, establishment=self.establishment, role=client_role)
+        EstablishmentMembership.objects.create(user=self.account_b, establishment=self.establishment, role=client_role)
+        self.member_a = Client.objects.create(
+            organization=self.organization,
+            user=self.account_a,
+            first_name="Awa",
+            last_name="A",
+            phone="+22901000001",
+        )
+        self.member_b = Client.objects.create(
+            organization=self.organization,
+            user=self.account_b,
+            first_name="Komi",
+            last_name="B",
+            phone="+22901000002",
+        )
+        ClientEstablishment.objects.create(client=self.member_a, establishment=self.establishment)
+        ClientEstablishment.objects.create(client=self.member_b, establishment=self.establishment)
+
+    def test_portal_rejects_anonymous_and_unlinked_staff_accounts(self):
+        paths = (
+            "/api/portal/dashboard/",
+            "/api/portal/profile/",
+            "/api/portal/subscriptions/",
+            "/api/portal/payments/",
+            "/api/portal/attendance/",
+            "/api/portal/training/assignments/",
+            "/api/portal/training/workouts/",
+            "/api/portal/nutrition/assignments/",
+            "/api/portal/nutrition/diary/",
+            "/api/portal/bookings/",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.client.force_authenticate(user=None)
+                self.assertIn(self.client.get(path).status_code, (401, 403))
+                self.client.force_authenticate(user=self.owner)
+                self.assertIn(self.client.get(path).status_code, (403, 404))
+
+    def test_linked_profile_requires_matching_active_client_membership(self):
+        from clients.models import ClientEstablishment
+        from establishments.models import EstablishmentMembership
+
+        account = User.objects.create_user(
+            email="linked-without-client-role@example.test",
+            password="SafePass123!",
+        )
+        member = Client.objects.create(
+            organization=self.organization,
+            user=account,
+            first_name="Sans",
+            last_name="Rôle client",
+            phone="+22901000004",
+        )
+        ClientEstablishment.objects.create(
+            client=member,
+            establishment=self.establishment,
+        )
+        staff_membership = EstablishmentMembership.objects.create(
+            user=account,
+            establishment=self.establishment,
+            role=Group.objects.get(name="reception"),
+            is_active=True,
+        )
+
+        self.client.force_authenticate(user=account)
+        response = self.client.get("/api/portal/dashboard/")
+        self.assertIn(response.status_code, (403, 404))
+
+        staff_membership.role = Group.objects.get(name="client")
+        staff_membership.save(update_fields=["role"])
+        response = self.client.get("/api/portal/dashboard/")
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_portal_resolves_self_and_only_updates_allowed_profile_fields(self):
+        self.client.force_authenticate(user=self.account_a)
+        response = self.client.get("/api/portal/profile/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["id"], str(self.member_a.pk))
+        self.assertNotEqual(response.data["id"], str(self.member_b.pk))
+
+        updated = self.client.patch(
+            "/api/portal/profile/",
+            {
+                "first_name": "Awa mise à jour",
+                "id": str(self.member_b.pk),
+                "user": str(self.account_b.pk),
+                "status": "BLOCKED",
+                "organization": str(self.member_b.organization_id),
+            },
+            format="json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.member_a.refresh_from_db()
+        self.assertEqual(self.member_a.first_name, "Awa mise à jour")
+        self.assertEqual(self.member_a.user_id, self.account_a.pk)
+        self.assertEqual(self.member_a.status, Client.Status.ACTIVE)
+        self.assertEqual(self.member_b.first_name, "Komi")
+
+    def test_personal_lists_and_direct_details_are_isolated(self):
+        from django.utils import timezone
+        from attendance.models import Attendance
+        from establishments.models import EstablishmentSettings
+        from finance.models import Payment, PaymentMethod
+        from notifications.models import Notification
+        from subscriptions.models import Subscription, SubscriptionPlan, SubscriptionPlanPrice
+        from training.models import (
+            CoachProfile,
+            FoodDiaryEntry,
+            NutritionAssignment,
+            NutritionProgram,
+            TrainingAssignment,
+            TrainingProgram,
+            WorkoutLog,
+        )
+
+        now = timezone.now()
+        EstablishmentSettings.objects.create(establishment=self.establishment, currency="XOF")
+        plan = SubscriptionPlan.objects.create(
+            organization=self.organization,
+            name="Formule portail",
+            code="PORTAIL-PLAN",
+            duration_value=1,
+            duration_unit=SubscriptionPlan.DurationUnit.MONTHS,
+        )
+        price = SubscriptionPlanPrice.objects.create(
+            plan=plan,
+            establishment=self.establishment,
+            amount="12000.00",
+            currency="XOF",
+            valid_from=now.date() - timedelta(days=5),
+            is_active=True,
+        )
+        subscription = Subscription.objects.create(
+            organization=self.organization,
+            client=self.member_b,
+            plan=plan,
+            establishment=self.establishment,
+            price=price,
+            start_date=now.date(),
+            end_date=now.date() + timedelta(days=30),
+            duration_value_snapshot=1,
+            duration_unit_snapshot=SubscriptionPlan.DurationUnit.MONTHS,
+            plan_name_snapshot=plan.name,
+            plan_code_snapshot=plan.code,
+            original_amount="12000.00",
+            currency="XOF",
+            discount_amount="0.00",
+            amount_due="12000.00",
+            status=Subscription.Status.ACTIVE,
+        )
+        payment = Payment.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            client=self.member_b,
+            payment_method=PaymentMethod.objects.get(code="CASH"),
+            reference="PORTAL-FOREIGN-PAY",
+            amount="12000.00",
+            currency="XOF",
+            status=Payment.Status.CONFIRMED,
+            confirmed_at=now,
+        )
+        Attendance.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            client=self.member_b,
+            checked_in_at=now,
+            status=Attendance.Status.PRESENT,
+        )
+        FoodDiaryEntry.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            member=self.member_b,
+            meal_date=now.date(),
+            meal_name="Entrée privée",
+        )
+        coach = CoachProfile.objects.create(organization=self.organization, user=self.owner)
+        training_program = TrainingProgram.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            coach=coach,
+            name="Programme privé",
+            goal=TrainingProgram.Goal.STRENGTH,
+            level=TrainingProgram.Level.BEGINNER,
+        )
+        TrainingAssignment.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            client=self.member_b,
+            coach=coach,
+            source_program=training_program,
+            snapshot_program=training_program,
+            start_date=now.date(),
+            status=TrainingAssignment.Status.ACTIVE,
+        )
+        WorkoutLog.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            client=self.member_b,
+            performed_at=now,
+        )
+        nutrition_program = NutritionProgram.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            coach=coach,
+            member=self.member_b,
+            name="Nutrition privée",
+            goal=NutritionProgram.Goal.HABITS,
+            status=NutritionProgram.Status.ACTIVE,
+            is_template=False,
+            snapshot_for_member=self.member_b,
+        )
+        NutritionAssignment.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            member=self.member_b,
+            coach=coach,
+            source_program=nutrition_program,
+            snapshot_program=nutrition_program,
+            starts_on=now.date(),
+            status=NutritionAssignment.Status.ACTIVE,
+        )
+        private_notification = Notification.objects.create(
+            organization=self.organization,
+            recipient=self.account_b,
+            title="Message privé",
+            message="Notification pour B",
+        )
+        self.client.force_authenticate(user=self.account_a)
+        for path in (
+            "/api/portal/subscriptions/",
+            "/api/portal/payments/",
+            "/api/portal/attendance/",
+            "/api/portal/training/assignments/",
+            "/api/portal/training/workouts/",
+            "/api/portal/nutrition/assignments/",
+            "/api/portal/nutrition/diary/",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(response.data["count"], 0)
+        self.assertEqual(
+            self.client.get(f"/api/portal/subscriptions/{subscription.pk}/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/portal/payments/{payment.pk}/").status_code,
+            404,
+        )
+        self.assertEqual(self.client.get("/api/notifications/notifications/").data["count"], 0)
+        self.assertEqual(
+            self.client.get(f"/api/notifications/notifications/{private_notification.pk}/").status_code,
+            404,
+        )
+        self.client.force_authenticate(user=self.account_b)
+        for path in (
+            "/api/portal/subscriptions/",
+            "/api/portal/payments/",
+            "/api/portal/attendance/",
+            "/api/portal/training/assignments/",
+            "/api/portal/training/workouts/",
+            "/api/portal/nutrition/assignments/",
+            "/api/portal/nutrition/diary/",
+        ):
+            with self.subTest(member="B", path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(response.data["count"], 1)
+        self.assertEqual(self.client.get("/api/notifications/notifications/").data["count"], 1)
+        self.assertEqual(
+            self.client.get(f"/api/portal/subscriptions/{subscription.pk}/").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/portal/payments/{payment.pk}/").status_code,
+            200,
+        )
+
+    def test_bookings_use_backend_capacity_waitlist_and_self_cancellation(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from training.models import CoachProfile, SessionRegistration, TrainingSession
+
+        coach = CoachProfile.objects.create(organization=self.organization, user=self.owner)
+        starts_at = timezone.now() + timedelta(days=3)
+        session = TrainingSession.objects.create(
+            organization=self.organization,
+            establishment=self.establishment,
+            coach=coach,
+            kind=TrainingSession.Kind.GROUP,
+            title="Circuit du soir",
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=1),
+            capacity=1,
+            waitlist_enabled=True,
+        )
+
+        self.client.force_authenticate(user=self.account_a)
+        available = self.client.get("/api/portal/bookings/")
+        self.assertEqual(available.status_code, 200, available.data)
+        self.assertEqual(available.data["count"], 1)
+        self.assertEqual(available.data["results"][0]["booked_count"], 0)
+        booked = self.client.post(
+            "/api/portal/bookings/create/",
+            {"session_id": str(session.pk)},
+            format="json",
+        )
+        self.assertEqual(booked.status_code, 201, booked.data)
+        self.assertEqual(booked.data["status"], SessionRegistration.Status.BOOKED)
+
+        self.client.force_authenticate(user=self.account_b)
+        waiting = self.client.post(
+            "/api/portal/bookings/create/",
+            {"session_id": str(session.pk)},
+            format="json",
+        )
+        self.assertEqual(waiting.status_code, 201, waiting.data)
+        self.assertEqual(waiting.data["status"], SessionRegistration.Status.WAITLISTED)
+        self.assertEqual(waiting.data["waitlist_position"], 1)
+
+        self.client.force_authenticate(user=self.account_a)
+        cancelled = self.client.post(
+            f"/api/portal/bookings/{session.pk}/cancel/",
+            {},
+            format="json",
+        )
+        self.assertEqual(cancelled.status_code, 200, cancelled.data)
+        promoted = SessionRegistration.objects.get(pk=waiting.data["id"])
+        self.assertEqual(promoted.status, SessionRegistration.Status.BOOKED)
+
+        self.client.force_authenticate(user=self.account_b)
+        listed = self.client.get("/api/portal/bookings/")
+        self.assertEqual(listed.status_code, 200, listed.data)
+        self.assertEqual(
+            listed.data["results"][0]["registration"]["status"],
+            SessionRegistration.Status.BOOKED,
+        )
+        dashboard = self.client.get("/api/portal/dashboard/")
+        self.assertEqual(dashboard.status_code, 200, dashboard.data)
+        self.assertEqual(len(dashboard.data["upcoming_sessions"]), 1)
+        self.assertEqual(
+            dashboard.data["upcoming_sessions"][0]["session_id"],
+            str(session.pk),
+        )
+        self.assertEqual(
+            dashboard.data["upcoming_sessions"][0]["registration_status"],
+            SessionRegistration.Status.BOOKED,
+        )
+
+    def test_staff_invitation_activates_only_the_unique_matching_client_profile(self):
+        from urllib.parse import parse_qs, urlparse
+        from django.core import mail
+        from clients.models import ClientEstablishment
+
+        member = Client.objects.create(
+            organization=self.organization,
+            first_name="Mina",
+            last_name="Invitée",
+            phone="+22901000003",
+            email="mina.portal@example.test",
+        )
+        ClientEstablishment.objects.create(client=member, establishment=self.establishment)
+        self.client.force_authenticate(user=self.owner)
+        invited = self.client.post(
+            f"/api/clients/{member.pk}/portal-invitation/",
+            {},
+            format="json",
+        )
+        self.assertEqual(invited.status_code, 201, invited.data)
+        self.assertEqual(invited.data["role"], "CLIENT")
+        self.assertNotIn("token", invited.data)
+        self.assertEqual(len(mail.outbox), 1)
+
+        accept_url = next(
+            word for word in mail.outbox[0].body.split()
+            if "accept-invitation?" in word
+        )
+        token = parse_qs(urlparse(accept_url).query)["token"][0]
+        anonymous_client = self.client_class()
+        accepted = anonymous_client.post(
+            "/api/auth/accept-invitation/",
+            {"token": token, "password": "MemberPortalPassword123!"},
+            format="json",
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.data)
+        self.assertTrue(accepted.data["client_portal_linked"])
+        member.refresh_from_db()
+        self.assertEqual(member.user.email, "mina.portal@example.test")
+        logged_in = anonymous_client.post(
+            "/api/auth/login/",
+            {"email": "mina.portal@example.test", "password": "MemberPortalPassword123!"},
+            format="json",
+        )
+        self.assertEqual(logged_in.status_code, 200, logged_in.data)
+        self.assertEqual(
+            anonymous_client.get("/api/portal/profile/").data["id"],
+            str(member.pk),
         )

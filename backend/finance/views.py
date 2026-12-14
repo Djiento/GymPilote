@@ -900,15 +900,23 @@ class FinancialReportView(APIView):
         )
         if self.kind == "payments":
             queryset, _scope = _filter_report_scope(request, Payment.objects.all())
+            pending_payments = Q(status=Payment.Status.PENDING)
+            confirmed_payments = Q(
+                status__in=[
+                    Payment.Status.CONFIRMED,
+                    Payment.Status.PARTIALLY_REFUNDED,
+                    Payment.Status.REFUNDED,
+                ]
+            )
             if start:
                 queryset = queryset.filter(
-                    Q(confirmed_at__date__gte=start)
-                    | Q(status=Payment.Status.PENDING, created_at__date__gte=start)
+                    (pending_payments & Q(created_at__date__gte=start))
+                    | (confirmed_payments & Q(confirmed_at__date__gte=start))
                 )
             if end:
                 queryset = queryset.filter(
-                    Q(confirmed_at__date__lte=end)
-                    | Q(status=Payment.Status.PENDING, created_at__date__lte=end)
+                    (pending_payments & Q(created_at__date__lte=end))
+                    | (confirmed_payments & Q(confirmed_at__date__lte=end))
                 )
             result = list(
                 queryset.values(

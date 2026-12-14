@@ -136,6 +136,10 @@ def update_training_session(*, session, actor, fields):
         raise ValidationError({"status": "Une séance terminée ou annulée ne peut pas être modifiée."})
     CoachProfile.objects.select_for_update().get(pk=session.coach_id)
     old = {"starts_at": session.starts_at.isoformat(), "ends_at": session.ends_at.isoformat()}
+    schedule_changed = any(
+        field in fields and fields[field] != getattr(session, field)
+        for field in ("starts_at", "ends_at")
+    )
     for field, value in fields.items():
         setattr(session, field, value)
     if not validate_actor_coach(actor, session.establishment, session.coach):
@@ -163,6 +167,20 @@ def update_training_session(*, session, actor, fields):
         new_values={"starts_at": session.starts_at.isoformat(), "ends_at": session.ends_at.isoformat()},
         reason=session.availability_override_reason if session.override_availability else "",
     )
+    if schedule_changed:
+        from notifications.automation import queue_booking_event
+        from notifications.models import NotificationEventType
+
+        registrations = SessionRegistration.objects.filter(
+            session=session,
+            status=SessionRegistration.Status.BOOKED,
+        ).select_related("client", "session__establishment")
+        for registration in registrations:
+            queue_booking_event(
+                registration,
+                NotificationEventType.BOOKING_MODIFIED,
+                occurrence=session.updated_at.isoformat(),
+            )
     return session
 
 
@@ -177,9 +195,14 @@ def _promote_waitlist(session):
         .first()
     )
     if registration:
+        registration.registered_at = timezone.now()
         registration.status = SessionRegistration.Status.BOOKED
         registration.waitlist_position = None
-        registration.save(update_fields=["status", "waitlist_position"])
+        registration.save(update_fields=["status", "waitlist_position", "registered_at"])
+        from notifications.automation import queue_booking_event
+        from notifications.models import NotificationEventType
+
+        queue_booking_event(registration, NotificationEventType.BOOKING_CONFIRMED)
         for position, waiting in enumerate(
             SessionRegistration.objects.filter(
                 session=session,
@@ -259,10 +282,18 @@ def register_session_member(*, session_id, client, actor):
     existing = SessionRegistration.objects.filter(session=session, client=client).first()
     try:
         if existing:
+            if (
+                state == SessionRegistration.Status.BOOKED
+                and existing.status in {
+                    SessionRegistration.Status.CANCELLED,
+                    SessionRegistration.Status.WAITLISTED,
+                }
+            ):
+                existing.registered_at = timezone.now()
             existing.status = state
             existing.waitlist_position = position
             existing.cancelled_at = None
-            existing.save(update_fields=["status", "waitlist_position", "cancelled_at"])
+            existing.save(update_fields=["status", "waitlist_position", "cancelled_at", "registered_at"])
             registration = existing
         else:
             registration = SessionRegistration.objects.create(
@@ -279,6 +310,11 @@ def register_session_member(*, session_id, client, actor):
         establishment=session.establishment,
         defaults={"is_active": True},
     )
+    if registration.status == SessionRegistration.Status.BOOKED:
+        from notifications.automation import queue_booking_event
+        from notifications.models import NotificationEventType
+
+        queue_booking_event(registration, NotificationEventType.BOOKING_CONFIRMED)
     return registration
 
 
@@ -307,6 +343,10 @@ def unregister_session_member(*, session_id, client, actor):
     registration.cancelled_at = timezone.now()
     registration.waitlist_position = None
     registration.save(update_fields=["status", "cancelled_at", "waitlist_position"])
+    from notifications.automation import queue_booking_event
+    from notifications.models import NotificationEventType
+
+    queue_booking_event(registration, NotificationEventType.BOOKING_CANCELLED)
     if was_booked:
         _promote_waitlist(session)
     return registration
@@ -340,6 +380,19 @@ def cancel_training_session(*, session, actor, reason):
         new_values={"status": session.status},
         reason=reason,
     )
+    from notifications.automation import queue_booking_event
+    from notifications.models import NotificationEventType
+
+    registrations = SessionRegistration.objects.filter(
+        session=session,
+        status__in=(SessionRegistration.Status.BOOKED, SessionRegistration.Status.WAITLISTED),
+    ).select_related("client", "session__establishment")
+    for registration in registrations:
+        queue_booking_event(
+            registration,
+            NotificationEventType.BOOKING_CANCELLED,
+            occurrence=f"session-cancelled:{session.updated_at.isoformat()}",
+        )
     return session
 
 

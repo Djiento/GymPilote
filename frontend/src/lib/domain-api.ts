@@ -17,6 +17,7 @@ export const domainApi = {
   updateClient: (id: string, body: FormData | Record<string, unknown>) => request<ClientRecord>(`/api/clients/${id}/`, { method: "PATCH", body: body instanceof FormData ? body : JSON.stringify(body) }),
   clientStatus: (id: string, status: ClientRecord["status"]) => request<ClientRecord>(`/api/clients/${id}/status/`, { method: "POST", body: JSON.stringify({ status }) }),
   archiveClient: (id: string) => request<ClientRecord>(`/api/clients/${id}/archive/`, { method: "POST", body: "{}" }),
+  inviteClientPortal: (id: string) => request<{ id: string; email: string; role: string; expires_at: string }>(`/api/clients/${id}/portal-invitation/`, { method: "POST", body: "{}" }),
   clientHistory: (id: string, signal?: AbortSignal) => request<{ client: ClientRecord; establishments: ClientRecord["establishments"] }>(`/api/clients/${id}/history/`, { signal }),
   clientSubscriptions: (id: string, params: Record<string, string | number | null | undefined> = {}, signal?: AbortSignal) => request<ApiList<SubscriptionRecord>>(`/api/subscriptions/${query({ ...params, client_id: id })}`, { signal }),
   clientPayments: (id: string, params: Record<string, string | number | null | undefined> = {}, signal?: AbortSignal) => request<ApiList<PaymentRecord>>(`/api/payments/${query({ ...params, client_id: id })}`, { signal }),

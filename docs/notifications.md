@@ -3,19 +3,23 @@
 Les notifications internes sont locales et isolées par destinataire.
 
 Les canaux externes utilisent `ExternalProvider`, `MessageTemplate` et `NotificationDelivery`.
-Les fournisseurs et secrets ne sont jamais exposés dans les réponses API; la configuration est en écriture seule.
+La configuration administrable de l'e-mail SMTP, de Twilio SMS et de WhatsApp
+Cloud API est partagée par organisation. Les secrets sont chiffrés dans
+`ExternalProvider.encrypted_credentials` et ne sont jamais retournés par l'API
+ou l'administration Django.
 
 Les livraisons sont différées, avec tentatives, prochain essai, erreurs et clé d'antidoublon.
 La connexion Internet ou un fournisseur externe ne doit jamais bloquer les opérations métier locales.
 
 ## Adaptateurs externes et fonctionnement hors ligne
 
-Les adaptateurs `twilio_sms` et `whatsapp_cloud` sont implémentés avec la
-bibliothèque standard Python. Aucun identifiant ni jeton ne doit être placé
-dans `ExternalProvider.configuration` : les secrets sont lus depuis
-l'environnement du processus Django.
+Les adaptateurs `smtp`, `twilio_sms` et `whatsapp_cloud` réutilisent ces mêmes
+modèles. Les secrets configurés dans l'application sont chiffrés au repos et
+séparés de la configuration non secrète. Les fournisseurs préconfigurés par
+environnement restent disponibles comme repli de compatibilité pour SMS et
+WhatsApp.
 
-Variables facultatives :
+Variables facultatives de compatibilité :
 
 - `GYMPILOTE_TWILIO_ACCOUNT_SID`, `GYMPILOTE_TWILIO_AUTH_TOKEN` et
   `GYMPILOTE_TWILIO_FROM_NUMBER` pour l'API SMS officielle Twilio.
@@ -31,7 +35,10 @@ Meta. Le payload facultatif `language` choisit la langue (par défaut `fr`) et
 `components` fournit les paramètres du modèle. Le destinataire doit être au
 format international accepté par le fournisseur. Twilio peut entraîner des
 frais; l'accès à WhatsApp Cloud API dépend de la configuration et des règles
-commerciales de Meta. Aucun de ces comptes n'est fourni ou activé par GymPilote.
+commerciales de Meta. Aucun compte externe n'est fourni ou activé par GymPilote.
+
+L'interface de configuration et les actions de test sont décrites dans
+[`phase-2-configuration-communications.md`](./phase-2-configuration-communications.md).
 
 Le traitement marque une livraison `PROCESSING` dans une courte transaction,
 puis appelle le fournisseur hors transaction. Une erreur réseau/configuration
@@ -74,3 +81,13 @@ Les tests standard simulent les adaptateurs et n'émettent aucun vrai message.
 L'implémentation des appels officiels ne prouve pas qu'un compte fournisseur,
 un numéro expéditeur, un modèle WhatsApp ou une livraison réelle a été activé
 et vérifié.
+
+## Automatisations bilingues
+
+La Phase 3 ajoute des modèles FR/EN, des règles par établissement, les
+préférences de communication des clients et l’historique des livraisons.
+L’acceptation d’une requête par un fournisseur est désormais distincte d’une
+livraison confirmée : le statut utilisé est `ACCEPTED`; `DELIVERED` attend une
+confirmation fournisseur. Les détails d’événements, de variables, de
+permissions, de migration et de limitations sont dans
+[`phase-3-automatisation-notifications.md`](./phase-3-automatisation-notifications.md).

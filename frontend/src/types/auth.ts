@@ -24,6 +24,7 @@ export type CurrentUser = {
   roles: string[];
   permissions: string[];
   active_establishment_id: string | null;
+  default_establishment_id: string | null;
 };
 
 export type Paginated<T> = { count: number; next: string | null; previous: string | null; results: T[] };

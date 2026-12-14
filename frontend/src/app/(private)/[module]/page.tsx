@@ -17,8 +17,6 @@ const modules: Record<string, { title: string; description: string; permissions:
   suppliers: { title: "Fournisseurs", description: "Fournisseurs et commandes d’achat", permissions: ["view_supplier", "manage_inventory"] },
   notifications: { title: "Notifications", description: "Notifications et livraisons", permissions: ["view_notification"] },
   reports: { title: "Rapports", description: "Rapports d’activité et financiers", permissions: ["view_reports", "view_financial_reports"] },
-  users: { title: "Utilisateurs", description: "Comptes et membres de votre équipe", permissions: ["view_user", "manage_users", "manage_staff"] },
-  establishments: { title: "Établissements", description: "Sites accessibles à votre organisation", permissions: ["view_establishment", "manage_establishments"] },
 };
 
 for (const implemented of ["clients", "subscriptions", "payments", "cash", "attendance", "coaches", "training", "nutrition"]) delete modules[implemented];

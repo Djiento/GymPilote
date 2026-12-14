@@ -4,6 +4,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     EstablishmentInvitationRevokeView,
+    EstablishmentInvitationResendView,
     EstablishmentInvitationsView,
     EstablishmentMemberDetailView,
     EstablishmentMembersView,
@@ -38,5 +39,11 @@ urlpatterns = [
         "<uuid:invitation_id>/revoke/",
         EstablishmentInvitationRevokeView.as_view(),
         name="establishment-invitation-revoke",
+    ),
+    path(
+        "establishments/<uuid:establishment_id>/invitations/"
+        "<uuid:invitation_id>/resend/",
+        EstablishmentInvitationResendView.as_view(),
+        name="establishment-invitation-resend",
     ),
 ] + router.urls

@@ -78,3 +78,14 @@ existants du domaine `/api/training/`. Les fiches coach, l’édition structuré
 des programmes sportifs, les historiques paginés et l’adhérence calculée par le
 backend sont documentés avec leurs limites dans
 [`docs/frontend-phase-11.3.md`](../docs/frontend-phase-11.3.md).
+
+La fiche coach présente aussi les programmes et séances présents dans les pages
+retournées par Django, en signalant qu’elles ne forment pas nécessairement un
+historique complet. L’édition d’un modèle nutritionnel transmet sa composition
+imbriquée au PATCH existant; Django versionne le modèle et conserve les snapshots
+déjà attribués. Les endpoints et limites de données ou d’audit consultable sont
+décrits dans le document de Phase 11.3.
+
+## Module métier Phase 11.4
+
+Les écrans de stocks, fournisseurs, approvisionnements, ventes, notifications et rapports utilisent les endpoints Django présents et les actions métier dédiées. Les pages et leurs limites d’API sont détaillées dans [`docs/frontend-phase-11.4.md`](../docs/frontend-phase-11.4.md).

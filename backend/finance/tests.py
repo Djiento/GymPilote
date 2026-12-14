@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from threading import Event, Thread
 from unittest import skipUnless
@@ -11,6 +11,7 @@ from django.core.cache import cache
 from django.db import close_old_connections, connection, transaction
 from django.test import TestCase, TransactionTestCase
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.roles import ensure_role_groups
@@ -139,6 +140,33 @@ class FinanceServiceTests(TestCase):
             subscription_id=subscription.pk if subscription else None,
             allocation_amount=allocation_amount,
             **fields,
+        )
+
+    def make_report_payment(
+        self,
+        *,
+        reference,
+        amount,
+        status,
+        created_at,
+        confirmed_at=None,
+        establishment=None,
+    ):
+        return Payment.objects.create(
+            organization=self.organization,
+            establishment=establishment or self.establishment,
+            client=self.client_record,
+            payment_method=self.cash,
+            reference=reference,
+            amount=Decimal(amount),
+            currency="XOF",
+            status=status,
+            created_at=timezone.make_aware(datetime.fromisoformat(created_at)),
+            confirmed_at=(
+                timezone.make_aware(datetime.fromisoformat(confirmed_at))
+                if confirmed_at
+                else None
+            ),
         )
 
     def test_cash_payment_confirmation_creates_receipt_and_cash_movement(self):
@@ -880,6 +908,105 @@ class FinanceServiceTests(TestCase):
         self.assertEqual(first.status_code, 200, first.data)
         self.assertEqual(second.status_code, 429, second.data)
         cache.clear()
+
+    def test_payment_report_handles_empty_results_and_date_and_site_filters(self):
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+        empty_response = client.get(
+            "/api/financial-reports/payments/",
+            {"establishment_id": str(self.establishment.pk)},
+        )
+        self.assertEqual(empty_response.status_code, 200, empty_response.data)
+        self.assertEqual(empty_response.data, {"results": []})
+
+        report_day = "2026-03-10T12:00:00"
+        outside_day = "2026-03-09T12:00:00"
+        self.make_report_payment(
+            reference="REPORT-CONFIRMED",
+            amount="120.00",
+            status=Payment.Status.CONFIRMED,
+            created_at=outside_day,
+            confirmed_at=report_day,
+        )
+        self.make_report_payment(
+            reference="REPORT-PENDING",
+            amount="30.00",
+            status=Payment.Status.PENDING,
+            created_at=report_day,
+        )
+        self.make_report_payment(
+            reference="REPORT-FAILED",
+            amount="40.00",
+            status=Payment.Status.FAILED,
+            created_at=report_day,
+        )
+        other_establishment = Establishment.objects.create(
+            organization=self.organization,
+            name="Salle secondaire",
+            code="SECONDAIRE",
+        )
+        response = client.get(
+            "/api/financial-reports/payments/",
+            {
+                "establishment_id": str(self.establishment.pk),
+                "period": "custom",
+                "start": "2026-03-10",
+                "end": "2026-03-10",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(
+            {(row["status"], str(row["total"])) for row in response.data["results"]},
+            {("CONFIRMED", "120.00"), ("PENDING", "30.00")},
+        )
+
+        other_site_response = client.get(
+            "/api/financial-reports/payments/",
+            {"establishment_id": str(other_establishment.pk)},
+        )
+        self.assertEqual(other_site_response.status_code, 200, other_site_response.data)
+        self.assertEqual(other_site_response.data, {"results": []})
+
+        other_owner = User.objects.create_user(
+            email="finance-other-owner@gympilote.test",
+            password="SecurePassword123!",
+        )
+        other_organization = Organization.objects.create(
+            owner=other_owner,
+            name="Autre organisation finance",
+        )
+        foreign_establishment = Establishment.objects.create(
+            organization=other_organization,
+            name="Salle étrangère",
+            code="ETRANGERE",
+        )
+        foreign_response = client.get(
+            "/api/financial-reports/payments/",
+            {"establishment_id": str(foreign_establishment.pk)},
+        )
+        self.assertEqual(foreign_response.status_code, 404, foreign_response.data)
+
+    def test_payment_report_rejects_invalid_date_bounds(self):
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+
+        response = client.get(
+            "/api/financial-reports/payments/",
+            {"period": "custom", "start": "not-a-date", "end": "2026-03-10"},
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+
+    def test_financial_report_routes_dispatch_with_the_configured_kind(self):
+        client = APIClient()
+        client.force_authenticate(user=self.owner)
+
+        for report_kind in ("payments", "revenue", "expenses", "cash"):
+            response = client.get(
+                f"/api/financial-reports/{report_kind}/",
+                {"establishment_id": str(self.establishment.pk)},
+            )
+            self.assertEqual(response.status_code, 200, response.data)
 
     def test_api_configures_expense_categories_and_partial_activation_policy(self):
         client = APIClient()

@@ -29,14 +29,19 @@ def create_staff_invitation(
     last_name,
     role,
     invited_by,
+    allow_existing_membership=False,
 ):
     User = get_user_model()
     existing_user = User.objects.filter(email__iexact=email).first()
-    if existing_user and EstablishmentMembership.objects.filter(
-        establishment=establishment,
-        user=existing_user,
-        is_active=True,
-    ).exists():
+    if (
+        existing_user
+        and not allow_existing_membership
+        and EstablishmentMembership.objects.filter(
+            establishment=establishment,
+            user=existing_user,
+            is_active=True,
+        ).exists()
+    ):
         raise ValidationError(
             {"email": "Cet utilisateur est déjà affecté à l'établissement."}
         )
@@ -71,5 +76,6 @@ def create_staff_invitation(
             f"Cette invitation expire dans 7 jours : {accept_url}"
         ),
         email,
+        organization=establishment.organization,
     )
     return invitation

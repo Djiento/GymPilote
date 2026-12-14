@@ -3,7 +3,7 @@ import type { Paginated } from "@/types/auth";
 export type ApiList<T> = Paginated<T> | T[];
 
 export type ClientRecord = {
-  id: string; code: string; first_name: string; last_name: string; birth_date: string | null;
+  id: string; code: string; user?: string | null; first_name: string; last_name: string; birth_date: string | null;
   sex: "FEMALE" | "MALE" | "OTHER" | "UNSPECIFIED" | ""; phone: string; secondary_phone: string;
   email: string; address: string; city: string; country: string; profile_photo: string | null;
   profession: string; internal_notes?: string; status: "ACTIVE" | "INACTIVE" | "BLOCKED" | "ARCHIVED";

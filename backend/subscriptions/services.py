@@ -41,7 +41,7 @@ def _event(
     new_values=None,
     reason="",
 ):
-    return SubscriptionEvent.objects.create(
+    event = SubscriptionEvent.objects.create(
         subscription=subscription,
         event_type=event_type,
         actor=actor,
@@ -49,6 +49,18 @@ def _event(
         new_values=new_values or {},
         reason=reason,
     )
+    if event_type == SubscriptionEvent.Type.EXPIRED:
+        from notifications.automation import queue_subscription_expiration
+
+        queue_subscription_expiration(subscription)
+    elif (
+        event_type == SubscriptionEvent.Type.ACTIVATED
+        and subscription.previous_subscription_id
+    ):
+        from notifications.automation import queue_subscription_renewal
+
+        queue_subscription_renewal(subscription)
+    return event
 
 
 def _operational_currency(establishment):

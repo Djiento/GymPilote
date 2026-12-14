@@ -50,26 +50,22 @@ urlpatterns = [
     ),
     path(
         "financial-reports/payments/",
-        FinancialReportView.as_view(),
-        {"kind": "payments"},
+        FinancialReportView.as_view(kind="payments"),
         name="financial-payment-report",
     ),
     path(
         "financial-reports/revenue/",
-        FinancialReportView.as_view(),
-        {"kind": "revenue"},
+        FinancialReportView.as_view(kind="revenue"),
         name="financial-revenue-report",
     ),
     path(
         "financial-reports/expenses/",
-        FinancialReportView.as_view(),
-        {"kind": "expenses"},
+        FinancialReportView.as_view(kind="expenses"),
         name="financial-expense-report",
     ),
     path(
         "financial-reports/cash/",
-        FinancialReportView.as_view(),
-        {"kind": "cash"},
+        FinancialReportView.as_view(kind="cash"),
         name="financial-cash-report",
     ),
     path(

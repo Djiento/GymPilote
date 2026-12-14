@@ -8,6 +8,8 @@ from drf_yasg.views import get_schema_view
 
 from core.permissions import ApiDocumentationPermission
 
+handler500 = "core.views.api_server_error"
+
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", include("accounts.urls")),

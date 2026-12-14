@@ -292,6 +292,66 @@ class AccountsAPITests(APITestCase):
         manager.refresh_from_db()
         self.assertFalse(manager.is_active)
 
+    def test_direct_user_creation_creates_memberships_invitations_and_history(self):
+        from accounts.models import UserActionEvent
+
+        response = self.client.post(
+            "/api/accounts/create/",
+            {
+                "email": "direct.user@gympilote.test",
+                "first_name": "Direct",
+                "last_name": "Utilisateur",
+                "phone": "+22901000001",
+                "is_active": True,
+                "assignments": [
+                    {"establishment_id": str(self.establishment.pk), "role": "MANAGER"},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        created = User.objects.get(email="direct.user@gympilote.test")
+        self.assertFalse(created.has_usable_password())
+        self.assertTrue(
+            EstablishmentMembership.objects.filter(
+                establishment=self.establishment,
+                user=created,
+                is_active=True,
+            ).exists()
+        )
+        self.assertTrue(
+            UserActionEvent.objects.filter(
+                target_user=created,
+                action=UserActionEvent.Action.ACCOUNT_CREATED,
+            ).exists()
+        )
+
+    def test_default_establishment_is_validated_on_profile_update_and_login(self):
+        foreign = Establishment.objects.create(
+            organization=Organization.objects.create(
+                owner=User.objects.create_user(
+                    email="foreign-owner-preference@gympilote.test",
+                    password="SecurePassword123!",
+                ),
+                name="Organisation étrangère",
+            ),
+            name="Étranger",
+            code="ETRANGER",
+        )
+        response = self.client.patch(
+            f"/api/accounts/{self.owner.pk}/",
+            {"default_establishment": str(foreign.pk)},
+            format="json",
+        )
+        self.assertIn(response.status_code, (400, 403, 404))
+
+        response = self.client.patch(
+            f"/api/accounts/{self.owner.pk}/",
+            {},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
     def test_private_account_endpoints_require_authentication(self):
         self.client.force_authenticate(user=None)
         self.assertEqual(

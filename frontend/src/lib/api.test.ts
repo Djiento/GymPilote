@@ -44,9 +44,28 @@ describe("client API", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ email: ["Adresse invalide."] }), { status: 400, headers: { "content-type": "application/json" } }));
     await expect(request("/api/auth/login/", { method: "POST", body: "{}" })).rejects.toMatchObject({ status: 400, message: "Adresse invalide." });
   });
-  it.each([404, 500, 502])("preserves backend HTTP %i errors", async (status) => {
+  it("preserves client-side API errors while hiding server error details", async () => {
+    const serverMessage = "Une erreur 404";
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: serverMessage }), { status: 404, headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "Traceback secret interne" }), { status: 500, headers: { "content-type": "application/json" } }));
+    await expect(api.initialSetupStatus()).rejects.toMatchObject({ status: 404, message: serverMessage });
+    await expect(api.initialSetupStatus()).rejects.toMatchObject({
+      status: 500,
+      payload: null,
+      message: "Une erreur est survenue sur le serveur. Réessayez plus tard.",
+    });
+  });
+  it("does not expose HTML error pages or accept unexpected HTML success responses", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("<html><body>TypeError: private traceback</body></html>", { status: 500, headers: { "content-type": "text/html" } }))
+      .mockResolvedValueOnce(new Response("<html><body>Unexpected</body></html>", { status: 200, headers: { "content-type": "text/html" } }));
+    await expect(api.initialSetupStatus()).rejects.toMatchObject({ status: 500, message: "Une erreur est survenue sur le serveur. Réessayez plus tard." });
+    await expect(api.initialSetupStatus()).rejects.toMatchObject({ status: 200, message: "Le serveur a renvoyé une réponse inattendue. Réessayez plus tard." });
+  });
+  it.each([500, 502])("hides backend HTTP %i details", async (status) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ detail: `Erreur ${status}` }), { status, headers: { "content-type": "application/json" } }));
-    await expect(api.initialSetupStatus()).rejects.toMatchObject({ status, message: `Erreur ${status}` });
+    await expect(api.initialSetupStatus()).rejects.toMatchObject({ status, message: "Une erreur est survenue sur le serveur. Réessayez plus tard." });
   });
   it("reports a network failure separately from an HTTP response", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));

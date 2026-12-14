@@ -16,7 +16,6 @@ export type InitialSetupResponse = { account: Omit<LoginResponse, "csrfToken">; 
 export const INITIAL_SETUP_STATUS_KEY = ["auth", "initial-setup-status"];
 
 function messageFrom(payload: ApiErrorPayload, fallback: string) {
-  if (typeof payload === "string") return payload;
   if (payload && typeof payload === "object") {
     const detail = payload.detail;
     if (typeof detail === "string") return detail;
@@ -26,6 +25,10 @@ function messageFrom(payload: ApiErrorPayload, fallback: string) {
     }
   }
   return fallback;
+}
+
+function isJson(contentType: string) {
+  return contentType.includes("json");
 }
 
 export async function ensureCsrf() {
@@ -50,13 +53,32 @@ export async function request<T>(path: string, init: RequestInit = {}, includeCs
     throw new ApiError(0, null, "Connexion au serveur impossible. Vérifiez le réseau local et réessayez.");
   }
   const contentType = response.headers.get("content-type") ?? "";
-  const payload = response.status === 204 ? null : contentType.includes("json") ? await response.json().catch(() => null) : await response.text().catch(() => "");
+  const jsonResponse = isJson(contentType);
+  const payload = response.status === 204 || !jsonResponse
+    ? null
+    : await response.json().catch(() => null);
   if (!response.ok) {
     if (response.status === 403 && typeof payload === "object" && payload && "detail" in payload) {
       const detail = String((payload as { detail: unknown }).detail).toLowerCase();
       if (detail.includes("credentials") || detail.includes("authentification") || detail.includes("identifiants")) setCsrfToken(null);
     }
-    throw new ApiError(response.status, payload as ApiErrorPayload, messageFrom(payload as ApiErrorPayload, `Erreur serveur (${response.status}).`));
+    const fallback = response.status >= 500
+      ? "Une erreur est survenue sur le serveur. Réessayez plus tard."
+      : `Erreur serveur (${response.status}).`;
+    throw new ApiError(
+      response.status,
+      response.status >= 500 ? null : payload as ApiErrorPayload,
+      response.status >= 500
+        ? fallback
+        : messageFrom(payload as ApiErrorPayload, fallback),
+    );
+  }
+  if (response.status !== 204 && !jsonResponse) {
+    throw new ApiError(
+      response.status,
+      null,
+      "Le serveur a renvoyé une réponse inattendue. Réessayez plus tard.",
+    );
   }
   return payload as T;
 }
@@ -77,5 +99,6 @@ export const api = {
     return user;
   },
   logout: () => request<{ detail: string }>("/api/auth/logout/", { method: "POST", body: "{}" }),
+  acceptInvitation: (token: string, password: string) => request<{ account: unknown; membership_id: string; client_portal_linked: boolean }>("/api/auth/accept-invitation/", { method: "POST", body: JSON.stringify({ token, password }) }),
   selectEstablishment: (establishment_id: string) => request<{ active_establishment_id: string }>("/api/auth/active-establishment/", { method: "POST", body: JSON.stringify({ establishment_id }) }),
 };

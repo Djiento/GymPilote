@@ -70,6 +70,40 @@ class OrganizationAPITests(APITestCase):
         organization.refresh_from_db()
         self.assertEqual(organization.name, "Nouveau nom")
 
+    def test_owner_can_update_organization_contact_settings(self):
+        organization = Organization.objects.create(
+            owner=self.user,
+            name="Organisation locale",
+        )
+        response = self.client.patch(
+            f"/api/organizations/{organization.pk}/settings/",
+            {
+                "legal_name": "Gym Excellence SARL",
+                "email": "contact@gympilote.test",
+                "phone": "+22900000000",
+                "city": "Cotonou",
+                "country": "Bénin",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        organization.settings.refresh_from_db()
+        self.assertEqual(organization.settings.legal_name, "Gym Excellence SARL")
+        self.assertEqual(organization.settings.email, "contact@gympilote.test")
+        self.assertEqual(organization.settings.city, "Cotonou")
+
+    def test_other_owner_cannot_access_organization_contact_settings(self):
+        organization = Organization.objects.create(
+            owner=self.other_user,
+            name="Organisation privée",
+        )
+        response = self.client.patch(
+            f"/api/organizations/{organization.pk}/settings/",
+            {"phone": "+22900000000"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
     def test_cannot_access_another_owner_organization(self):
         organization = Organization.objects.create(
             owner=self.other_user,

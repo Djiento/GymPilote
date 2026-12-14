@@ -19,7 +19,7 @@ from accounts.permissions import (
     can_manage_membership,
     has_establishment_permission,
 )
-from accounts.roles import role_group_name
+from accounts.roles import role_code_for_group, role_group_name
 from organizations.models import Organization
 from .models import (
     Establishment,
@@ -38,6 +38,8 @@ from .serializers import (
     StaffInvitationSerializer,
 )
 from .services import create_staff_invitation
+from accounts.services import log_user_action
+from accounts.models import UserActionEvent
 
 
 class EstablishmentViewSet(viewsets.ModelViewSet):
@@ -66,6 +68,8 @@ class EstablishmentViewSet(viewsets.ModelViewSet):
 
     def get_establishment_permission(self):
         if self.action in {"list", "retrieve"}:
+            return "view_establishment"
+        if self.action == "settings_detail" and self.request.method == "GET":
             return "view_establishment"
         if self.action in {"activate", "deactivate", "settings_detail"}:
             return "manage_settings"
@@ -130,6 +134,7 @@ class EstablishmentViewSet(viewsets.ModelViewSet):
             )
             return Response(serializer.data)
 
+        previous_logo = settings_obj.logo
         serializer = EstablishmentSettingsUpdateSerializer(
             settings_obj,
             data=request.data,
@@ -138,6 +143,10 @@ class EstablishmentViewSet(viewsets.ModelViewSet):
         )
         serializer.is_valid(raise_exception=True)
         serializer.save()
+        if previous_logo and previous_logo.name != settings_obj.logo.name:
+            storage = previous_logo.storage
+            previous_name = previous_logo.name
+            transaction.on_commit(lambda: storage.delete(previous_name))
         return Response(serializer.data)
 
 
@@ -239,6 +248,18 @@ class EstablishmentMembersView(GenericAPIView):
             membership.role = group
             membership.is_active = True
             membership.save(update_fields=["role", "is_active"])
+        log_user_action(
+            actor=request.user,
+            target_user=user,
+            action=(
+                UserActionEvent.Action.MEMBERSHIP_ADDED
+                if created
+                else UserActionEvent.Action.MEMBERSHIP_UPDATED
+            ),
+            organization=establishment.organization,
+            establishment=establishment,
+            context={"role": role_code, "is_active": membership.is_active},
+        )
 
         return Response(
             EstablishmentMembershipSerializer(membership).data,
@@ -304,6 +325,14 @@ class EstablishmentMemberDetailView(APIView):
                 Group,
                 name=role_group_name(role_code),
             )
+            log_user_action(
+                actor=request.user,
+                target_user=membership.user,
+                action=UserActionEvent.Action.MEMBERSHIP_UPDATED,
+                organization=establishment.organization,
+                establishment=establishment,
+                context={"role": role_code, "field": "role"},
+            )
         if "is_active" in updates:
             if updates["is_active"] and not membership.user.is_active:
                 raise ValidationError(
@@ -311,16 +340,37 @@ class EstablishmentMemberDetailView(APIView):
                 )
             membership.is_active = updates["is_active"]
         membership.save()
+        if "is_active" in updates:
+            log_user_action(
+                actor=request.user,
+                target_user=membership.user,
+                action=(
+                    UserActionEvent.Action.MEMBERSHIP_ADDED
+                    if updates["is_active"]
+                    else UserActionEvent.Action.MEMBERSHIP_REMOVED
+                ),
+                organization=establishment.organization,
+                establishment=establishment,
+                context={"role": role_code_for_group(membership.role.name), "is_active": updates["is_active"]},
+            )
         return Response(EstablishmentMembershipSerializer(membership).data)
 
     def delete(self, request, establishment_id, member_id):
-        _, membership = self._get_membership(
+        establishment, membership = self._get_membership(
             request,
             establishment_id,
             member_id,
         )
         membership.is_active = False
         membership.save(update_fields=["is_active"])
+        log_user_action(
+            actor=request.user,
+            target_user=membership.user,
+            action=UserActionEvent.Action.MEMBERSHIP_REMOVED,
+            organization=establishment.organization,
+            establishment=establishment,
+            context={"role": role_code_for_group(membership.role.name)},
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -368,6 +418,15 @@ class EstablishmentInvitationsView(GenericAPIView):
             role=get_object_or_404(Group, name=role_group_name(role_code)),
             invited_by=request.user,
         )
+        invited_user = get_user_model().objects.filter(email__iexact=invitation.email).first()
+        log_user_action(
+            actor=request.user,
+            target_user=invited_user,
+            action=UserActionEvent.Action.INVITATION_SENT,
+            organization=establishment.organization,
+            establishment=establishment,
+            context={"role": role_code, "expires_at": invitation.expires_at.isoformat()},
+        )
         return Response(
             StaffInvitationSerializer(invitation).data,
             status=status.HTTP_201_CREATED,
@@ -391,4 +450,58 @@ class EstablishmentInvitationRevokeView(APIView):
         )
         invitation.revoked_at = timezone.now()
         invitation.save(update_fields=["revoked_at"])
+        invited_user = get_user_model().objects.filter(email__iexact=invitation.email).first()
+        log_user_action(
+            actor=request.user,
+            target_user=invited_user,
+            action=UserActionEvent.Action.INVITATION_REVOKED,
+            organization=establishment.organization,
+            establishment=establishment,
+            context={"role": role_code_for_group(invitation.role.name)},
+        )
         return Response({"detail": "Invitation révoquée."})
+
+
+class EstablishmentInvitationResendView(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [UserRateThrottle]
+
+    @transaction.atomic
+    def post(self, request, establishment_id, invitation_id):
+        establishment = _get_staff_managed_establishment(
+            request,
+            establishment_id,
+        )
+        old_invitation = get_object_or_404(
+            StaffInvitation.objects.select_related("role"),
+            pk=invitation_id,
+            establishment=establishment,
+        )
+        if old_invitation.accepted_at:
+            raise ValidationError({"invitation": "Une invitation acceptée ne peut pas être renvoyée."})
+        role_code = role_code_for_group(old_invitation.role.name)
+        if not can_assign_role(request.user, establishment, role_code):
+            raise PermissionDenied("Vous ne pouvez pas attribuer ce rôle.")
+
+        invitation = create_staff_invitation(
+            establishment=establishment,
+            email=old_invitation.email,
+            first_name=old_invitation.first_name,
+            last_name=old_invitation.last_name,
+            role=old_invitation.role,
+            invited_by=request.user,
+            allow_existing_membership=True,
+        )
+        invited_user = get_user_model().objects.filter(email__iexact=invitation.email).first()
+        log_user_action(
+            actor=request.user,
+            target_user=invited_user,
+            action=UserActionEvent.Action.INVITATION_RESENT,
+            organization=establishment.organization,
+            establishment=establishment,
+            context={"role": role_code, "expires_at": invitation.expires_at.isoformat()},
+        )
+        return Response(
+            StaffInvitationSerializer(invitation).data,
+            status=status.HTTP_201_CREATED,
+        )

@@ -1,6 +1,7 @@
 import uuid
-from datetime import timedelta
+from datetime import timedelta, datetime
 from decimal import Decimal
+
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -590,6 +591,14 @@ def confirm_payment(payment_id, actor, **confirmation_data):
         old_values={"status": Payment.Status.PENDING},
         new_values={"status": payment.status, "confirmed_at": now.isoformat()},
     )
+    from notifications.automation import queue_payment_event
+    from notifications.models import NotificationEventType
+
+    queue_payment_event(
+        payment,
+        NotificationEventType.PAYMENT_CONFIRMED,
+        receipt=receipt,
+    )
 
     for allocation in payment.allocations.select_related("subscription").all():
         subscription = Subscription.objects.select_for_update().get(
@@ -660,6 +669,10 @@ def fail_payment(payment_id, actor, reason):
         new_values={"status": payment.status},
         reason=reason,
     )
+    from notifications.automation import queue_payment_event
+    from notifications.models import NotificationEventType
+
+    queue_payment_event(payment, NotificationEventType.PAYMENT_FAILED)
     return payment
 
 

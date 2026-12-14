@@ -1,13 +1,24 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Q
 from rest_framework import serializers
+
+from establishments.models import Establishment
+
+from .models import UserActionEvent
 
 
 User = get_user_model()
 
 
 class AccountSerializer(serializers.ModelSerializer):
+    default_establishment = serializers.PrimaryKeyRelatedField(
+        queryset=Establishment.objects.none(),
+        required=False,
+        allow_null=True,
+    )
+
     class Meta:
         model = User
         fields = (
@@ -17,6 +28,7 @@ class AccountSerializer(serializers.ModelSerializer):
             "last_name",
             "phone",
             "is_active",
+            "default_establishment",
             "created_at",
             "last_login",
         )
@@ -27,6 +39,21 @@ class AccountSerializer(serializers.ModelSerializer):
             "created_at",
             "last_login",
         )
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get("request")
+        if request and request.user.is_authenticated:
+            fields["default_establishment"].queryset = Establishment.objects.filter(
+                Q(organization__owner=request.user)
+                | Q(
+                    memberships__user=request.user,
+                    memberships__is_active=True,
+                ),
+                is_active=True,
+                organization__is_active=True,
+            ).distinct()
+        return fields
 
 
 class LoginSerializer(serializers.Serializer):
@@ -96,6 +123,41 @@ class PasswordChangeSerializer(serializers.Serializer):
 
 class EstablishmentSelectionSerializer(serializers.Serializer):
     establishment_id = serializers.UUIDField()
+
+
+class DirectUserAssignmentSerializer(serializers.Serializer):
+    establishment_id = serializers.UUIDField()
+    role = serializers.CharField()
+
+
+class DirectUserCreateSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    phone = serializers.CharField(max_length=30, required=False, allow_blank=True)
+    is_active = serializers.BooleanField(required=False, default=True)
+    assignments = DirectUserAssignmentSerializer(many=True)
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+
+class UserActionEventSerializer(serializers.ModelSerializer):
+    actor_email = serializers.EmailField(source="actor.email", read_only=True, allow_null=True)
+    target_email = serializers.EmailField(source="target_user.email", read_only=True, allow_null=True)
+    establishment_name = serializers.CharField(source="establishment.name", read_only=True, allow_null=True)
+
+    class Meta:
+        model = UserActionEvent
+        fields = (
+            "id",
+            "action",
+            "actor_email",
+            "target_email",
+            "establishment_name",
+            "context",
+            "created_at",
+        )
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):

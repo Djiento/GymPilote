@@ -35,6 +35,22 @@ class NotificationSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "organization", "recipient", "read_at", "created_at"]
 
 
+class InternalNotificationCreateSerializer(serializers.Serializer):
+    establishment_id = serializers.UUIDField()
+    recipient = serializers.UUIDField()
+    title = serializers.CharField(max_length=180)
+    message = serializers.CharField()
+    category = serializers.ChoiceField(
+        choices=Notification.Category.choices,
+        required=False,
+        default=Notification.Category.OTHER,
+    )
+    link = serializers.CharField(max_length=500, required=False, allow_blank=True)
+    object_type = serializers.CharField(max_length=80, required=False, allow_blank=True)
+    object_id = serializers.UUIDField(required=False, allow_null=True)
+    deduplication_key = serializers.CharField(max_length=120, required=False, allow_blank=True)
+
+
 class NotificationPreferenceSerializer(serializers.ModelSerializer):
     class Meta:
         model = NotificationPreference
@@ -323,6 +339,11 @@ class NotificationDeliverySerializer(serializers.ModelSerializer):
             "accepted_at",
             "sent_at",
             "deduplication_key",
+            "booking_registration",
+            "booking_registered_at",
+            "booking_session_starts_at",
+            "quarantined_at",
+            "quarantine_reason",
             "created_at",
             "updated_at",
         )

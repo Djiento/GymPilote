@@ -22,11 +22,32 @@ class ExternalProviderAdmin(admin.ModelAdmin):
     )
 
 
+@admin.register(NotificationDelivery)
+class NotificationDeliveryAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "organization",
+        "establishment",
+        "event_type",
+        "status",
+        "quarantined_at",
+        "attempts",
+    )
+    list_filter = ("status", "channel", "quarantined_at")
+    search_fields = ("destination", "quarantine_reason", "deduplication_key")
+    readonly_fields = tuple(field.name for field in NotificationDelivery._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 admin.site.register([
     Notification,
     NotificationPreference,
     MessageTemplate,
-    NotificationDelivery,
     EstablishmentNotificationSettings,
     NotificationAutomationRule,
     ClientNotificationPreference,

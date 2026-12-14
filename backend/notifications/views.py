@@ -1,5 +1,6 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -19,8 +20,12 @@ from .communications import (
     record_provider_test,
     save_provider_configuration,
 )
-from .services import create_internal_notification, process_notification_delivery
-from .automation import preview_template
+from .services import (
+    create_internal_notification,
+    process_notification_delivery,
+    quarantine_delivery_locked,
+)
+from .automation import delivery_quarantine_reason, preview_template
 from .models import (
     ClientNotificationPreference,
     EstablishmentNotificationSettings,
@@ -29,7 +34,6 @@ from .models import (
 )
 from .permissions import notification_establishments
 from clients.models import Client
-from establishments.models import EstablishmentMembership
 
 
 class NotificationViewSet(viewsets.ModelViewSet):
@@ -41,36 +45,36 @@ class NotificationViewSet(viewsets.ModelViewSet):
         return Notification.objects.filter(recipient=self.request.user).select_related("organization")
 
     def create(self, request, *args, **kwargs):
-        if not request.user.is_superuser:
-            manageable_orgs = notification_organizations(request.user, "manage_notifications")
-            if not manageable_orgs.exists():
-                raise PermissionDenied()
-            organization = manageable_orgs.filter(pk=request.data.get("organization")).first()
-            if not organization:
-                raise NotFound()
-        else:
-            organization = get_object_or_404(notification_organizations(request.user, "manage_notifications"), pk=request.data.get("organization"))
-        recipient = get_object_or_404(request.user.__class__.objects.filter(is_active=True), pk=request.data.get("recipient"))
-        recipient_in_organization = (
-            recipient.pk == organization.owner_id
-            or EstablishmentMembership.objects.filter(
-                user=recipient,
-                is_active=True,
-                establishment__organization=organization,
-            ).exists()
-        )
-        if not recipient_in_organization:
+        serializer = InternalNotificationCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        establishment = notification_establishments(
+            request.user,
+            "manage_notifications",
+        ).filter(pk=values["establishment_id"]).select_related("organization").first()
+        if not establishment:
             raise NotFound()
+        organization = establishment.organization
+        recipient = get_object_or_404(
+            request.user.__class__.objects.filter(is_active=True).filter(
+                Q(pk=organization.owner_id)
+                | Q(
+                    establishment_memberships__establishment=establishment,
+                    establishment_memberships__is_active=True,
+                )
+            ),
+            pk=values["recipient"],
+        )
         notification = create_internal_notification(
             organization=organization,
             recipient=recipient,
-            title=request.data.get("title", ""),
-            message=request.data.get("message", ""),
-            category=request.data.get("category", "OTHER"),
-            link=request.data.get("link", ""),
-            object_type=request.data.get("object_type", ""),
-            object_id=request.data.get("object_id"),
-            deduplication_key=request.data.get("deduplication_key", ""),
+            title=values["title"],
+            message=values["message"],
+            category=values["category"],
+            link=values.get("link", ""),
+            object_type=values.get("object_type", ""),
+            object_id=values.get("object_id"),
+            deduplication_key=values.get("deduplication_key", ""),
         )
         return Response(NotificationSerializer(notification).data, status=status.HTTP_201_CREATED)
 
@@ -409,14 +413,34 @@ class NotificationDeliveryViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         sites = notification_establishments(self.request.user)
-        legacy_organizations = notification_organizations(self.request.user)
+        legacy_organizations = notification_organizations(self.request.user).filter(
+            owner=self.request.user
+        )
+        if self.request.user.is_superuser:
+            legacy_organizations = notification_organizations(self.request.user)
         queryset = NotificationDelivery.objects.filter(
-            Q(establishment__in=sites)
+            Q(
+                establishment__in=sites,
+                establishment__organization_id=F("organization_id"),
+            )
             | Q(establishment__isnull=True, organization__in=legacy_organizations)
         ).select_related("establishment", "client", "template", "provider")
         establishment_id = self.request.query_params.get("establishment_id")
         if establishment_id:
-            queryset = queryset.filter(establishment_id=establishment_id)
+            establishment = sites.filter(pk=establishment_id).first()
+            if not establishment:
+                return queryset.none()
+            queryset = queryset.filter(
+                Q(
+                    establishment=establishment,
+                    organization_id=establishment.organization_id,
+                )
+                | Q(
+                    establishment__isnull=True,
+                    organization_id=establishment.organization_id,
+                    organization__in=legacy_organizations,
+                )
+            )
         return queryset
 
     @action(detail=True, methods=["post"])
@@ -428,17 +452,30 @@ class NotificationDeliveryViewSet(viewsets.ReadOnlyModelViewSet):
             )
             can_manage = (
                 notification_establishments(request.user, "manage_notifications").filter(
-                    pk=delivery.establishment_id
+                    pk=delivery.establishment_id,
+                    organization_id=delivery.organization_id,
                 ).exists()
                 if delivery.establishment_id
-                else notification_organizations(request.user, "manage_notifications").filter(
-                    pk=delivery.organization_id
-                ).exists()
+                else (
+                    request.user.is_superuser
+                    or (
+                        delivery.organization.owner_id
+                        and delivery.organization.owner_id == request.user.pk
+                    )
+                )
             )
             if not can_manage:
                 raise PermissionDenied()
             if delivery.status != NotificationDelivery.Status.FAILED:
                 raise ValidationError({"status": "Seules les livraisons en échec peuvent être relancées."})
+            if delivery.quarantined_at:
+                raise ValidationError(
+                    {"quarantine_reason": delivery.quarantine_reason or "Livraison mise en quarantaine."}
+                )
+            quarantine_reason = delivery_quarantine_reason(delivery)
+            if quarantine_reason:
+                quarantine_delivery_locked(delivery, quarantine_reason)
+                return Response(NotificationDeliverySerializer(delivery).data)
             if delivery.attempts >= delivery.max_attempts:
                 raise ValidationError({"attempts": "Le nombre maximal de tentatives est atteint."})
             delivery.next_attempt_at = timezone.now()

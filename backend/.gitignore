@@ -1,5 +1,8 @@
+# Environment files
 .venv/
 .env
+.env.*
+# Python
 __pycache__/
 *.py[cod]
 *.sqlite3
@@ -7,3 +10,8 @@ staticfiles/
 media/
 .pytest_cache/
 .coverage
+.pyc
+
+# Frontend
+node_modules/
+.next/

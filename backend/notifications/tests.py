@@ -11,9 +11,18 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from accounts.roles import ensure_role_groups
+from clients.models import Client, ClientEstablishment
+from establishments.models import Establishment
 from organizations.models import Organization
 
-from .models import ExternalProvider, MessageTemplate, Notification, NotificationDelivery, NotificationPreference
+from .models import (
+    ExternalProvider,
+    MessageTemplate,
+    Notification,
+    NotificationDelivery,
+    NotificationEventType,
+    NotificationPreference,
+)
 from .communications import CommunicationProviderError, decrypt_credential, encrypt_credential
 from .services import create_internal_notification, process_notification_delivery
 
@@ -27,6 +36,36 @@ class NotificationsPhase8Tests(TestCase):
         self.owner = User.objects.create_user(email="notification-owner@gympilote.test", password="SecurePassword123!")
         self.other = User.objects.create_user(email="notification-other@gympilote.test", password="SecurePassword123!")
         self.organization = Organization.objects.create(owner=self.owner, name="Notifications")
+        self.establishment = Establishment.objects.create(
+            organization=self.organization,
+            name="Salle des notifications",
+            code="NOTIFICATIONS",
+        )
+        self.client_record = Client.objects.create(
+            organization=self.organization,
+            first_name="Awa",
+            last_name="Mensah",
+            phone="+22961000000",
+        )
+        ClientEstablishment.objects.create(
+            client=self.client_record,
+            establishment=self.establishment,
+        )
+
+    def attach_delivery_context(self, delivery):
+        delivery.establishment = self.establishment
+        delivery.client = self.client_record
+        delivery.recipient = None
+        delivery.event_type = NotificationEventType.PAYMENT_CONFIRMED
+        delivery.save(
+            update_fields=[
+                "establishment",
+                "client",
+                "recipient",
+                "event_type",
+                "updated_at",
+            ]
+        )
 
     def test_internal_notification_is_isolated_and_deduplicated(self):
         first = create_internal_notification(
@@ -71,11 +110,14 @@ class NotificationsPhase8Tests(TestCase):
             channel=ExternalProvider.Channel.SMS,
             destination="+22900000000",
         )
-        result = process_notification_delivery(delivery.pk)
+        self.attach_delivery_context(delivery)
+        with patch("notifications.services.delivery_is_allowed", return_value=True):
+            result = process_notification_delivery(delivery.pk)
         self.assertEqual(result.status, NotificationDelivery.Status.ACCEPTED)
         self.assertEqual(result.provider_reference, "SM-test")
         send_sms.assert_called_once()
-        self.assertEqual(process_notification_delivery(delivery.pk).status, NotificationDelivery.Status.ACCEPTED)
+        with patch("notifications.services.delivery_is_allowed", return_value=True):
+            self.assertEqual(process_notification_delivery(delivery.pk).status, NotificationDelivery.Status.ACCEPTED)
         send_sms.assert_called_once()
 
     @patch("notifications.services.send_configured_message", return_value="")
@@ -108,7 +150,9 @@ class NotificationsPhase8Tests(TestCase):
             channel=ExternalProvider.Channel.EMAIL,
             destination="recipient@example.test",
         )
-        result = process_notification_delivery(delivery.pk)
+        self.attach_delivery_context(delivery)
+        with patch("notifications.services.delivery_is_allowed", return_value=True):
+            result = process_notification_delivery(delivery.pk)
         self.assertEqual(result.status, NotificationDelivery.Status.ACCEPTED)
         send_email.assert_called_once_with(
             provider,
@@ -117,7 +161,7 @@ class NotificationsPhase8Tests(TestCase):
             body="Message",
         )
 
-    def test_periodic_worker_command_processes_due_local_delivery(self):
+    def test_periodic_worker_quarantines_legacy_delivery_without_context(self):
         provider = ExternalProvider.objects.create(
             organization=self.organization,
             name="Local",
@@ -140,7 +184,9 @@ class NotificationsPhase8Tests(TestCase):
         )
         call_command("process_notifications", batch_size=20, lease_seconds=120)
         delivery.refresh_from_db()
-        self.assertEqual(delivery.status, NotificationDelivery.Status.ACCEPTED)
+        self.assertEqual(delivery.status, NotificationDelivery.Status.PENDING)
+        self.assertIsNotNone(delivery.quarantined_at)
+        self.assertIn("Établissement", delivery.quarantine_reason)
 
     @patch("notifications.services._send_twilio_sms")
     def test_delivery_already_claimed_by_another_worker_is_not_sent(self, send_sms):
@@ -197,11 +243,13 @@ class NotificationsPhase8Tests(TestCase):
             attempts=1,
             lease_token=uuid.uuid4(),
         )
+        self.attach_delivery_context(delivery)
         NotificationDelivery.objects.filter(pk=delivery.pk).update(
             updated_at=timezone.now() - timedelta(minutes=10)
         )
 
-        call_command("process_notifications", batch_size=20, lease_seconds=120)
+        with patch("notifications.services.delivery_is_allowed", return_value=True):
+            call_command("process_notifications", batch_size=20, lease_seconds=120)
         delivery.refresh_from_db()
         self.assertEqual(delivery.status, NotificationDelivery.Status.FAILED)
         self.assertIsNotNone(delivery.next_attempt_at)
@@ -210,7 +258,8 @@ class NotificationsPhase8Tests(TestCase):
         NotificationDelivery.objects.filter(pk=delivery.pk).update(
             next_attempt_at=timezone.now() - timedelta(seconds=1)
         )
-        call_command("process_notifications", batch_size=20, lease_seconds=120)
+        with patch("notifications.services.delivery_is_allowed", return_value=True):
+            call_command("process_notifications", batch_size=20, lease_seconds=120)
         delivery.refresh_from_db()
         self.assertEqual(delivery.status, NotificationDelivery.Status.ACCEPTED)
         self.assertEqual(delivery.attempts, 2)
@@ -237,7 +286,9 @@ class NotificationsPhase8Tests(TestCase):
             channel=ExternalProvider.Channel.WHATSAPP,
             destination="+22900000000",
         )
-        result = process_notification_delivery(delivery.pk)
+        self.attach_delivery_context(delivery)
+        with patch("notifications.services.delivery_is_allowed", return_value=True):
+            result = process_notification_delivery(delivery.pk)
         self.assertEqual(result.status, NotificationDelivery.Status.FAILED)
         self.assertEqual(result.attempts, 1)
         self.assertIsNotNone(result.next_attempt_at)

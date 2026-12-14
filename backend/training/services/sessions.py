@@ -126,6 +126,11 @@ def create_training_session(*, actor, establishment, coach, override_availabilit
 
 @transaction.atomic
 def update_training_session(*, session, actor, fields):
+    session = TrainingSession.objects.select_for_update().select_related(
+        "establishment",
+        "organization",
+        "coach",
+    ).get(pk=session.pk)
     if not has_training_permission(
         actor,
         session.establishment,
@@ -168,14 +173,19 @@ def update_training_session(*, session, actor, fields):
         reason=session.availability_override_reason if session.override_availability else "",
     )
     if schedule_changed:
-        from notifications.automation import queue_booking_event
+        from notifications.automation import cancel_booking_reminders, queue_booking_event
         from notifications.models import NotificationEventType
 
-        registrations = SessionRegistration.objects.filter(
-            session=session,
-            status=SessionRegistration.Status.BOOKED,
-        ).select_related("client", "session__establishment")
+        registrations = list(
+            SessionRegistration.objects.select_for_update(of=("self",))
+            .filter(
+                session=session,
+                status=SessionRegistration.Status.BOOKED,
+            )
+            .select_related("client", "session__establishment")
+        )
         for registration in registrations:
+            cancel_booking_reminders(registration)
             queue_booking_event(
                 registration,
                 NotificationEventType.BOOKING_MODIFIED,
@@ -343,9 +353,10 @@ def unregister_session_member(*, session_id, client, actor):
     registration.cancelled_at = timezone.now()
     registration.waitlist_position = None
     registration.save(update_fields=["status", "cancelled_at", "waitlist_position"])
-    from notifications.automation import queue_booking_event
+    from notifications.automation import cancel_booking_reminders, queue_booking_event
     from notifications.models import NotificationEventType
 
+    cancel_booking_reminders(registration)
     queue_booking_event(registration, NotificationEventType.BOOKING_CANCELLED)
     if was_booked:
         _promote_waitlist(session)
@@ -354,6 +365,10 @@ def unregister_session_member(*, session_id, client, actor):
 
 @transaction.atomic
 def cancel_training_session(*, session, actor, reason):
+    session = TrainingSession.objects.select_for_update().select_related(
+        "establishment",
+        "organization",
+    ).get(pk=session.pk)
     if not has_training_permission(
         actor,
         session.establishment,
@@ -380,14 +395,19 @@ def cancel_training_session(*, session, actor, reason):
         new_values={"status": session.status},
         reason=reason,
     )
-    from notifications.automation import queue_booking_event
+    from notifications.automation import cancel_booking_reminders, queue_booking_event
     from notifications.models import NotificationEventType
 
-    registrations = SessionRegistration.objects.filter(
-        session=session,
-        status__in=(SessionRegistration.Status.BOOKED, SessionRegistration.Status.WAITLISTED),
-    ).select_related("client", "session__establishment")
+    registrations = list(
+        SessionRegistration.objects.select_for_update(of=("self",))
+        .filter(
+            session=session,
+            status__in=(SessionRegistration.Status.BOOKED, SessionRegistration.Status.WAITLISTED),
+        )
+        .select_related("client", "session__establishment")
+    )
     for registration in registrations:
+        cancel_booking_reminders(registration)
         queue_booking_event(
             registration,
             NotificationEventType.BOOKING_CANCELLED,

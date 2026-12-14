@@ -1,13 +1,17 @@
 from datetime import timedelta
 import uuid
 
-from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from .automation import delivery_is_allowed
+from .automation import delivery_is_allowed, delivery_quarantine_reason
 from .communications import send_configured_message
-from .models import ExternalProvider, Notification, NotificationDelivery
+from .models import (
+    ExternalProvider,
+    Notification,
+    NotificationDelivery,
+    NotificationEventType,
+)
 
 
 def create_internal_notification(*, organization, recipient, title, message, category="OTHER", link="", object_type="", object_id=None, deduplication_key=""):
@@ -44,7 +48,204 @@ def create_internal_notification(*, organization, recipient, title, message, cat
         raise
 
 
+def quarantine_delivery_locked(delivery, reason):
+    delivery.quarantined_at = timezone.now()
+    delivery.quarantine_reason = reason
+    delivery.lease_token = None
+    delivery.save(
+        update_fields=[
+            "quarantined_at",
+            "quarantine_reason",
+            "lease_token",
+            "updated_at",
+        ]
+    )
+
+
+def _send_delivery(delivery):
+    adapter = delivery.provider.adapter
+    if (
+        delivery.provider.organization_id != delivery.organization_id
+        or delivery.template.organization_id != delivery.organization_id
+        or delivery.provider.channel != delivery.channel
+        or delivery.template.channel != delivery.channel
+    ):
+        raise RuntimeError(
+            "La livraison ne correspond pas à l'organisation ou au canal du fournisseur."
+        )
+    if not delivery.provider.is_active:
+        raise RuntimeError("Fournisseur désactivé.")
+    if adapter in {"console", "local", "simulation"}:
+        return f"SIM-{delivery.pk.hex}"
+    if adapter == "twilio_sms" and delivery.channel == ExternalProvider.Channel.SMS:
+        return _send_twilio_sms(delivery)
+    if adapter == "whatsapp_cloud" and delivery.channel == ExternalProvider.Channel.WHATSAPP:
+        return _send_whatsapp_cloud(delivery)
+    if adapter == "smtp" and delivery.channel == ExternalProvider.Channel.EMAIL:
+        return _send_smtp_email(delivery)
+    raise RuntimeError("Adaptateur externe non configuré ou canal incompatible.")
+
+
+def _process_booking_reminder_delivery(delivery_id):
+    from training.models import SessionRegistration, TrainingSession
+
+    reference = NotificationDelivery.objects.filter(pk=delivery_id).values(
+        "booking_registration_id",
+    ).get()
+    registration_id = reference["booking_registration_id"]
+    if not registration_id:
+        with transaction.atomic():
+            delivery = NotificationDelivery.objects.select_for_update(of=("self",)).get(
+                pk=delivery_id
+            )
+            if delivery.status not in {
+                NotificationDelivery.Status.PENDING,
+                NotificationDelivery.Status.FAILED,
+                NotificationDelivery.Status.PROCESSING,
+            }:
+                return delivery
+            reason = delivery_quarantine_reason(delivery)
+            if reason and not delivery.quarantined_at:
+                quarantine_delivery_locked(delivery, reason)
+            return delivery
+
+    session_id = SessionRegistration.objects.filter(pk=registration_id).values_list(
+        "session_id",
+        flat=True,
+    ).first()
+    if not session_id:
+        with transaction.atomic():
+            delivery = NotificationDelivery.objects.select_for_update(of=("self",)).get(
+                pk=delivery_id
+            )
+            if (
+                delivery.status in {
+                    NotificationDelivery.Status.PENDING,
+                    NotificationDelivery.Status.FAILED,
+                    NotificationDelivery.Status.PROCESSING,
+                }
+                and not delivery.quarantined_at
+            ):
+                quarantine_delivery_locked(
+                    delivery,
+                    "La séance liée au rappel n'existe plus.",
+                )
+            return delivery
+
+    with transaction.atomic():
+        session = TrainingSession.objects.select_for_update().get(pk=session_id)
+        registration = SessionRegistration.objects.select_for_update(of=("self",)).select_related(
+            "client",
+            "session",
+            "session__establishment",
+        ).get(pk=registration_id)
+        delivery = NotificationDelivery.objects.select_for_update(of=("self",)).select_related(
+            "provider",
+            "template",
+            "client",
+            "establishment",
+            "booking_registration",
+        ).get(pk=delivery_id)
+        if delivery.quarantined_at:
+            return delivery
+        if delivery.status not in {
+            NotificationDelivery.Status.PENDING,
+            NotificationDelivery.Status.FAILED,
+        }:
+            return delivery
+        reason = delivery_quarantine_reason(delivery)
+        if reason:
+            quarantine_delivery_locked(delivery, reason)
+            return delivery
+        now = timezone.now()
+        if delivery.next_attempt_at and delivery.next_attempt_at > now:
+            return delivery
+        if (
+            registration.status != SessionRegistration.Status.BOOKED
+            or session.status != TrainingSession.Status.SCHEDULED
+            or registration.session_id != session.pk
+            or delivery.booking_registered_at != registration.registered_at
+            or delivery.booking_session_starts_at != session.starts_at
+            or session.starts_at <= now
+        ):
+            delivery.status = NotificationDelivery.Status.CANCELLED
+            delivery.lease_token = None
+            delivery.next_attempt_at = None
+            delivery.save(
+                update_fields=[
+                    "status",
+                    "lease_token",
+                    "next_attempt_at",
+                    "updated_at",
+                ]
+            )
+            return delivery
+        if delivery.attempts >= delivery.max_attempts:
+            delivery.status = NotificationDelivery.Status.FAILED
+            delivery.save(update_fields=["status", "updated_at"])
+            return delivery
+        if not delivery_is_allowed(delivery):
+            delivery.status = NotificationDelivery.Status.CANCELLED
+            delivery.lease_token = None
+            delivery.next_attempt_at = None
+            delivery.last_error = "La règle ou les préférences du client ne permettent plus cet envoi."
+            delivery.save(
+                update_fields=[
+                    "status",
+                    "lease_token",
+                    "next_attempt_at",
+                    "last_error",
+                    "updated_at",
+                ]
+            )
+            return delivery
+
+        delivery.status = NotificationDelivery.Status.PROCESSING
+        delivery.attempts += 1
+        delivery.lease_token = uuid.uuid4()
+        delivery.save(update_fields=["status", "attempts", "lease_token", "updated_at"])
+        # Session edits and registration cancellations take these locks in the same order.
+        try:
+            provider_reference = _send_delivery(delivery)
+            status = NotificationDelivery.Status.ACCEPTED
+            last_error = ""
+        except Exception as exc:
+            provider_reference = ""
+            status = NotificationDelivery.Status.FAILED
+            last_error = str(exc)[:500]
+        delivery.status = status
+        delivery.provider_reference = provider_reference
+        delivery.last_error = last_error
+        delivery.accepted_at = timezone.now() if status == NotificationDelivery.Status.ACCEPTED else None
+        delivery.lease_token = None
+        delivery.next_attempt_at = (
+            timezone.now() + timedelta(minutes=min(5 * delivery.attempts, 60))
+            if status == NotificationDelivery.Status.FAILED
+            and delivery.attempts < delivery.max_attempts
+            else None
+        )
+        delivery.save(
+            update_fields=[
+                "status",
+                "provider_reference",
+                "accepted_at",
+                "last_error",
+                "next_attempt_at",
+                "lease_token",
+                "updated_at",
+            ]
+        )
+        return delivery
+
+
 def process_notification_delivery(delivery_id):
+    delivery_type = NotificationDelivery.objects.filter(pk=delivery_id).values_list(
+        "event_type",
+        flat=True,
+    ).get()
+    if delivery_type == NotificationEventType.BOOKING_REMINDER:
+        return _process_booking_reminder_delivery(delivery_id)
+
     # Claim the outbox row in a short transaction. Network I/O happens after
     # releasing the database lock so a slow provider cannot block other work.
     with transaction.atomic():
@@ -54,7 +255,13 @@ def process_notification_delivery(delivery_id):
             "client",
             "establishment",
         ).get(pk=delivery_id)
+        if delivery.quarantined_at:
+            return delivery
         if delivery.status not in {NotificationDelivery.Status.PENDING, NotificationDelivery.Status.FAILED}:
+            return delivery
+        quarantine_reason = delivery_quarantine_reason(delivery)
+        if quarantine_reason:
+            quarantine_delivery_locked(delivery, quarantine_reason)
             return delivery
         if delivery.next_attempt_at and delivery.next_attempt_at > timezone.now():
             return delivery
@@ -74,29 +281,8 @@ def process_notification_delivery(delivery_id):
         delivery.lease_token = lease_token
         delivery.save(update_fields=["status", "attempts", "lease_token", "updated_at"])
 
-    adapter = delivery.provider.adapter
     try:
-        if (
-            delivery.provider.organization_id != delivery.organization_id
-            or delivery.template.organization_id != delivery.organization_id
-            or delivery.provider.channel != delivery.channel
-            or delivery.template.channel != delivery.channel
-        ):
-            raise RuntimeError(
-                "La livraison ne correspond pas à l'organisation ou au canal du fournisseur."
-            )
-        if not delivery.provider.is_active:
-            raise RuntimeError("Fournisseur désactivé.")
-        if adapter in {"console", "local", "simulation"}:
-            provider_reference = f"SIM-{delivery.pk.hex}"
-        elif adapter == "twilio_sms" and delivery.channel == ExternalProvider.Channel.SMS:
-            provider_reference = _send_twilio_sms(delivery)
-        elif adapter == "whatsapp_cloud" and delivery.channel == ExternalProvider.Channel.WHATSAPP:
-            provider_reference = _send_whatsapp_cloud(delivery)
-        elif adapter == "smtp" and delivery.channel == ExternalProvider.Channel.EMAIL:
-            provider_reference = _send_smtp_email(delivery)
-        else:
-            raise RuntimeError("Adaptateur externe non configuré ou canal incompatible.")
+        provider_reference = _send_delivery(delivery)
         status = NotificationDelivery.Status.ACCEPTED
         last_error = ""
     except Exception as exc:

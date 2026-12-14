@@ -665,9 +665,10 @@ Les tests mentionnés sont seulement lus; **aucun n’a été exécuté**.
 10. Faire une revue navigateur des thèmes clair/sombre et responsive après les
     corrections de comportement, sans modifier l’identité visuelle.
 
-## 15. Confirmation du périmètre
+## 15. Confirmation du périmètre de l'audit initial
 
-- **Aucun code source, test, configuration ou migration n’a été modifié.**
+- **Au cours de l’audit initial, aucun code source, test, configuration ou
+  migration n’a été modifié.**
 - Le seul fichier créé pour cette intervention est ce rapport d’audit.
 - **Aucune migration n’a été appliquée.**
 - **Aucun test Django ou frontend, lint, contrôle TypeScript ou build n’a été
@@ -675,3 +676,41 @@ Les tests mentionnés sont seulement lus; **aucun n’a été exécuté**.
 - **Aucune base de données et aucune valeur `.env` ou secrète n’ont été
   consultées.**
 - La Phase 4 n’a pas été commencée.
+
+## 16. Suivi des corrections P0
+
+**Mise à jour : 14 décembre 2026.** Les corrections ciblées relatives à
+l’isolation et aux rappels sont implémentées dans le code, mais ne sont pas
+encore validées par exécution.
+
+- Les livraisons rattachées à un établissement sont visibles aux utilisateurs
+  autorisés pour cet établissement. Les lignes sans établissement sont
+  réservées au propriétaire de l’organisation concernée et aux
+  superutilisateurs; une permission sur une autre salle ne suffit plus.
+- Les livraisons actives dont l’établissement, le client, l’événement,
+  l’appartenance client ou l’occurrence de réservation ne sont pas fiables
+  reçoivent `quarantined_at` et `quarantine_reason`. Leur statut et leurs
+  données historiques sont conservés; le worker et le retry les ignorent.
+- Les créations de notifications internes exigent un établissement explicite,
+  une permission de gestion dans cet établissement et un destinataire qui en
+  est membre actif ou qui en est le propriétaire.
+- Les nouvelles livraisons de rappels référencent l’inscription et mémorisent
+  l’horodatage de cette occurrence ainsi que l’heure de début de séance. La
+  clé de déduplication inclut l’occurrence d’inscription et l’horaire. Une
+  clé historique déjà mise en quarantaine ne bloque pas la création
+  idempotente d’une nouvelle livraison correctement contextualisée.
+- Les modifications/annulations verrouillent la séance avant les inscriptions
+  et les livraisons, et annulent les rappels en attente, en échec ou en cours.
+  Le worker reprend le même ordre de verrous et vérifie l’état courant avant
+  l’envoi; pour cette vérification, le verrou source est gardé pendant l’appel
+  fournisseur.
+- La migration additive `0006_notification_delivery_booking_safety.py`
+  ajoute les métadonnées de quarantaine et les références d’occurrence puis
+  met en quarantaine les livraisons actives indéterminables sans modifier
+  leurs statuts. Son opération de données bloque volontairement le rollback :
+  retirer les champs ferait perdre la quarantaine et pourrait réactiver
+  l’envoi des anciennes lignes. Elle n’a pas été appliquée.
+- Des tests ciblés ont été ajoutés ou adaptés, mais **aucun test, lint,
+  contrôle TypeScript ou build n’a été exécuté**. Arrêter les anciens workers
+  avant la migration, puis valider d’abord sur une copie sauvegardée de la
+  base.

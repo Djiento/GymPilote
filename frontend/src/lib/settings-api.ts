@@ -93,6 +93,8 @@ export type NotificationDeliveryRecord = {
   status: "PENDING" | "PROCESSING" | "ACCEPTED" | "DELIVERED" | "SENT" | "FAILED" | "CANCELLED";
   attempts: number;
   last_error: string;
+  quarantined_at: string | null;
+  quarantine_reason: string;
   accepted_at: string | null;
   created_at: string;
 };

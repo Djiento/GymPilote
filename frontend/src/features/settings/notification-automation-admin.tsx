@@ -339,14 +339,15 @@ function DeliveryHistoryPanel({ records, loading, error, siteId, onSiteChange }:
   const retry = useMutation({
     mutationFn: settingsApi.retryNotificationDelivery,
     onSuccess: async delivery => {
-      if (delivery.status === "ACCEPTED") toast.success("Le fournisseur a accepté la requête; la livraison finale n’est pas confirmée.");
+      if (delivery.quarantined_at) toast.error(`Livraison mise en quarantaine : ${delivery.quarantine_reason || "contexte d’origine insuffisant"}.`);
+      else if (delivery.status === "ACCEPTED") toast.success("Le fournisseur a accepté la requête; la livraison finale n’est pas confirmée.");
       else if (delivery.status === "FAILED") toast.error(delivery.last_error || "La notification n’a pas été acceptée.");
       else toast(`État de la notification : ${delivery.status}.`);
       await queryClient.invalidateQueries({ queryKey: ["settings", "notification-deliveries", siteId] });
     },
     onError: error => toast.error(errorMessage(error)),
   });
-  return <Panel title="Historique des notifications" description="« Accepté » signifie que le fournisseur a accepté la requête; cela ne confirme pas la livraison finale.">
+  return <Panel title="Historique des notifications" description="« Accepté » signifie que le fournisseur a accepté la requête; cela ne confirme pas la livraison finale. Les anciennes livraisons sans établissement ne sont visibles qu’au propriétaire et restent en quarantaine.">
     {loading ? <LoadingState label="Chargement des établissements…" />
       : error ? <ErrorState title="Historique indisponible" detail={errorMessage(error)} />
         : records.length === 0 ? <EmptyState title="Aucun établissement accessible" detail="L’historique est isolé par établissement." />
@@ -380,9 +381,14 @@ function DeliveryRow({ delivery, canManage, pending, onRetry }: { delivery: Noti
     <td className="py-3 pr-3">{new Intl.DateTimeFormat("fr-FR", { dateStyle: "short", timeStyle: "short" }).format(new Date(delivery.created_at))}</td>
     <td className="py-3 pr-3">{delivery.event_type ? eventLabel(delivery.event_type) : delivery.message_kind}</td>
     <td className="py-3 pr-3">{delivery.channel}</td>
-    <td className="py-3 pr-3"><span>{statusLabels[delivery.status]}</span>{delivery.last_error && <p className="mt-1 max-w-xs text-xs text-red-700">{delivery.last_error}</p>}</td>
+    <td className="py-3 pr-3">
+      <span>{delivery.quarantined_at ? "En quarantaine" : statusLabels[delivery.status]}</span>
+      {delivery.quarantined_at
+        ? <p className="mt-1 max-w-xs text-xs muted">Non envoyée : {delivery.quarantine_reason || "Contexte d’origine insuffisant."}</p>
+        : delivery.last_error && <p className="mt-1 max-w-xs text-xs text-red-700">{delivery.last_error}</p>}
+    </td>
     <td className="py-3 pr-3">{delivery.attempts}</td>
-    <td className="py-2">{delivery.status === "FAILED" && canManage && <Button type="button" variant="outline" disabled={pending} onClick={onRetry}>Relancer</Button>}</td>
+    <td className="py-2">{delivery.status === "FAILED" && !delivery.quarantined_at && canManage && <Button type="button" variant="outline" disabled={pending} onClick={onRetry}>Relancer</Button>}</td>
   </tr>;
 }
 

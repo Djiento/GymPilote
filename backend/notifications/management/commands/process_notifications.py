@@ -8,8 +8,8 @@ from django.db.models import Q
 from django.utils import timezone
 
 from notifications.models import NotificationDelivery
-from notifications.automation import schedule_due_automations
-from notifications.services import process_notification_delivery
+from notifications.automation import delivery_quarantine_reason, schedule_due_automations
+from notifications.services import process_notification_delivery, quarantine_delivery_locked
 
 
 logger = logging.getLogger(__name__)
@@ -43,8 +43,13 @@ class Command(BaseCommand):
             stale = NotificationDelivery.objects.select_for_update(skip_locked=True).filter(
                 status=NotificationDelivery.Status.PROCESSING,
                 updated_at__lte=stale_before,
+                quarantined_at__isnull=True,
             )
             for delivery in stale:
+                quarantine_reason = delivery_quarantine_reason(delivery)
+                if quarantine_reason:
+                    quarantine_delivery_locked(delivery, quarantine_reason)
+                    continue
                 delivery.status = NotificationDelivery.Status.FAILED
                 delivery.lease_token = None
                 delivery.last_error = "Traitement interrompu; reprise automatique par le worker."
@@ -58,6 +63,7 @@ class Command(BaseCommand):
         due = NotificationDelivery.objects.filter(
             status__in=[NotificationDelivery.Status.PENDING, NotificationDelivery.Status.FAILED],
             attempts__lt=models.F("max_attempts"),
+            quarantined_at__isnull=True,
         ).filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=timezone.now()))
         delivery_ids = list(due.order_by("created_at").values_list("pk", flat=True)[:batch_size])
         for delivery_id in delivery_ids:

@@ -213,6 +213,15 @@ class NotificationDelivery(models.Model):
         blank=True,
         null=True,
     )
+    booking_registration = models.ForeignKey(
+        "training.SessionRegistration",
+        on_delete=models.PROTECT,
+        related_name="notification_deliveries",
+        blank=True,
+        null=True,
+    )
+    booking_registered_at = models.DateTimeField(blank=True, null=True)
+    booking_session_starts_at = models.DateTimeField(blank=True, null=True)
     recipient = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -241,6 +250,8 @@ class NotificationDelivery(models.Model):
     accepted_at = models.DateTimeField(blank=True, null=True)
     sent_at = models.DateTimeField(blank=True, null=True)
     deduplication_key = models.CharField(max_length=120, blank=True)
+    quarantined_at = models.DateTimeField(blank=True, null=True)
+    quarantine_reason = models.CharField(max_length=500, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

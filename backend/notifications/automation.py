@@ -6,6 +6,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.core.validators import validate_email
 from django.utils import timezone
 
@@ -271,15 +272,46 @@ def _delivery_key(event_type, event_key, channel, lead_days, lead_minutes):
     return f"{event_type}:{event_digest}:{channel}:{lead_days}:{lead_minutes}"
 
 
-def delivery_is_allowed(delivery):
-    if not delivery.client_id or not delivery.event_type or not delivery.establishment_id:
-        return True
+def delivery_quarantine_reason(delivery):
+    if not delivery.establishment_id:
+        return "Établissement d'origine indéterminable."
+    if not delivery.client_id:
+        return "Client destinataire indéterminable."
+    if not delivery.event_type or delivery.event_type not in EVENT_VARIABLES:
+        return "Événement métier d'origine indéterminable."
     if (
         delivery.establishment.organization_id != delivery.organization_id
         or delivery.client.organization_id != delivery.organization_id
-        or not delivery.provider.is_active
-        or not provider_is_configured(delivery.provider)
     ):
+        return "L'établissement ou le client ne correspond pas à l'organisation."
+    if delivery.recipient_id and delivery.client.user_id != delivery.recipient_id:
+        return "Le compte destinataire ne correspond pas au client."
+    if not delivery.client.establishment_links.filter(
+        establishment_id=delivery.establishment_id,
+        is_active=True,
+    ).exists():
+        return "Le client n'est pas rattaché activement à l'établissement."
+    if delivery.event_type == NotificationEventType.BOOKING_REMINDER:
+        if (
+            not delivery.booking_registration_id
+            or not delivery.booking_registered_at
+            or not delivery.booking_session_starts_at
+        ):
+            return "Occurrence d'inscription ou horaire du rappel indéterminable."
+        registration = delivery.booking_registration
+        if (
+            registration.client_id != delivery.client_id
+            or registration.session.establishment_id != delivery.establishment_id
+            or registration.session.organization_id != delivery.organization_id
+        ):
+            return "L'inscription du rappel ne correspond pas au client et à l'établissement."
+    return ""
+
+
+def delivery_is_allowed(delivery):
+    if delivery_quarantine_reason(delivery):
+        return False
+    if not delivery.provider.is_active or not provider_is_configured(delivery.provider):
         return False
     settings_record = EstablishmentNotificationSettings.objects.filter(
         establishment_id=delivery.establishment_id,
@@ -431,12 +463,37 @@ def enqueue_event(
             rule.lead_days,
             rule.lead_minutes,
         )
+        existing_delivery = NotificationDelivery.objects.filter(
+            organization_id=establishment.organization_id,
+            deduplication_key=delivery_key,
+        ).only("quarantined_at").first()
+        if existing_delivery and existing_delivery.quarantined_at:
+            registration_occurrence = (
+                f":{registration.pk}:{registration.registered_at.isoformat()}"
+                if registration
+                else ""
+            )
+            delivery_key = _delivery_key(
+                event_type,
+                (
+                    f"{event_key}:quarantine-recovery:"
+                    f"{establishment.pk}:{client.pk}{registration_occurrence}"
+                ),
+                rule.channel,
+                rule.lead_days,
+                rule.lead_minutes,
+            )
         _, created = NotificationDelivery.objects.get_or_create(
             organization_id=establishment.organization_id,
             deduplication_key=delivery_key,
             defaults={
                 "establishment": establishment,
                 "client": client,
+                "booking_registration": registration,
+                "booking_registered_at": registration.registered_at if registration else None,
+                "booking_session_starts_at": (
+                    registration.session.starts_at if registration else None
+                ),
                 "recipient": client.user,
                 "provider": provider,
                 "template": template,
@@ -507,6 +564,25 @@ def queue_booking_event(registration, event_type, *, occurrence=None):
     )
 
 
+def cancel_booking_reminders(registration):
+    return NotificationDelivery.objects.filter(
+        event_type=NotificationEventType.BOOKING_REMINDER,
+        booking_registration=registration,
+        booking_registered_at=registration.registered_at,
+        status__in=(
+            NotificationDelivery.Status.PENDING,
+            NotificationDelivery.Status.FAILED,
+            NotificationDelivery.Status.PROCESSING,
+        ),
+        quarantined_at__isnull=True,
+    ).update(
+        status=NotificationDelivery.Status.CANCELLED,
+        lease_token=None,
+        next_attempt_at=None,
+        updated_at=timezone.now(),
+    )
+
+
 def schedule_due_automations(now=None):
     now = now or timezone.now()
     queued = 0
@@ -564,26 +640,50 @@ def schedule_due_automations(now=None):
                     starts_at__gt=now,
                     starts_at__lte=now + timedelta(minutes=rule.lead_minutes),
                 )
-                registrations = SessionRegistration.objects.filter(
+                registration_ids = list(SessionRegistration.objects.filter(
                     session__in=sessions,
                     status=SessionRegistration.Status.BOOKED,
-                ).select_related(
-                    "client",
-                    "session__establishment",
-                    "session__establishment__organization",
-                    "session__coach__user",
-                )
-                for registration in registrations:
-                    queued += enqueue_event(
-                        event_type=NotificationEventType.BOOKING_REMINDER,
-                        event_key=(
-                            f"booking:{registration.pk}:reminder:"
-                            f"{registration.session.starts_at.isoformat()}"
-                        ),
-                        client=registration.client,
-                        establishment=establishment,
-                        message_kind=NotificationMessageKind.REMINDER,
-                        registration=registration,
-                        rule_id=rule.pk,
-                    )
+                ).values_list("pk", flat=True))
+                for registration_id in registration_ids:
+                    session_id = SessionRegistration.objects.filter(
+                        pk=registration_id,
+                    ).values_list("session_id", flat=True).first()
+                    if not session_id:
+                        continue
+                    with transaction.atomic():
+                        session = (
+                            TrainingSession.objects.select_for_update()
+                            .filter(pk=session_id)
+                            .first()
+                        )
+                        if session is None:
+                            continue
+                        registration = (
+                            SessionRegistration.objects.select_for_update(of=("self",))
+                            .select_related("client", "session__establishment")
+                            .filter(pk=registration_id, session_id=session.pk)
+                            .first()
+                        )
+                        if (
+                            registration is None
+                            or registration.status != SessionRegistration.Status.BOOKED
+                            or session.status != TrainingSession.Status.SCHEDULED
+                            or session.establishment_id != establishment.pk
+                            or session.starts_at <= now
+                            or session.starts_at > now + timedelta(minutes=rule.lead_minutes)
+                        ):
+                            continue
+                        queued += enqueue_event(
+                            event_type=NotificationEventType.BOOKING_REMINDER,
+                            event_key=(
+                                f"booking:{registration.pk}:reminder:"
+                                f"{registration.registered_at.isoformat()}:"
+                                f"{session.starts_at.isoformat()}"
+                            ),
+                            client=registration.client,
+                            establishment=establishment,
+                            message_kind=NotificationMessageKind.REMINDER,
+                            registration=registration,
+                            rule_id=rule.pk,
+                        )
     return queued
